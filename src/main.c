@@ -13250,70 +13250,145 @@ void OrbitCam_update_BANG_(OrbitCam* cam, float cur_MINUS_gn, double mx, double 
             float _543 = Float__MUL_(ry, fx);
             float _544 = Float__MINUS_(_539, _543);
             float uz = _544;
+            float _547 = ca_consume_touch_pan_x();
+            float tpx = _547;
+            float _550 = ca_consume_touch_pan_y();
+            float tpy = _550;
+            bool _572;
+            float _558 = Float_abs(tpx);
+            bool _560 = Float__GT_(_558, 1.0e-3f);
+            if (_560) {
+                bool _563 = true;
+                _572 = _563;
+            } else {
+                float _568 = Float_abs(tpy);
+                bool _570 = Float__GT_(_568, 1.0e-3f);
+                bool _571 = _570;
+                _572 = _571;
+            }
+            if (_572) {
+                /* let */ {
+                    float _579 = Float__MUL_(dist, 1.65e-3f);
+                    float ps = _579;
+                    float _584 = Float__MUL_(4.0e-2f, cur_MINUS_gn);
+                    float lo = _584;
+                    float _589 = Float__MUL_(0.96f, cur_MINUS_gn);
+                    float hi = _589;
+                    float* _601 = OrbitCam_tx(cam);
+                    float _602 = Float_copy(_601);
+                    float _609 = Float__MINUS_(0.0f, rx);
+                    float _611 = Float__MUL_(_609, tpx);
+                    float _615 = Float__MUL_(ux, tpy);
+                    float _616 = Float__PLUS_(_611, _615);
+                    float _618 = Float__MUL_(_616, ps);
+                    float _619 = Float__PLUS_(_602, _618);
+                    float _620 = Float_clamp__float(lo, hi, _619);
+                    OrbitCam_set_MINUS_tx_BANG_(cam, _620);
+                    float* _631 = OrbitCam_ty(cam);
+                    float _632 = Float_copy(_631);
+                    float _639 = Float__MINUS_(0.0f, ry);
+                    float _641 = Float__MUL_(_639, tpx);
+                    float _645 = Float__MUL_(uy, tpy);
+                    float _646 = Float__PLUS_(_641, _645);
+                    float _648 = Float__MUL_(_646, ps);
+                    float _649 = Float__PLUS_(_632, _648);
+                    float _650 = Float_clamp__float(lo, hi, _649);
+                    OrbitCam_set_MINUS_ty_BANG_(cam, _650);
+                    float* _661 = OrbitCam_tz(cam);
+                    float _662 = Float_copy(_661);
+                    float _669 = Float__MINUS_(0.0f, rz);
+                    float _671 = Float__MUL_(_669, tpx);
+                    float _675 = Float__MUL_(uz, tpy);
+                    float _676 = Float__PLUS_(_671, _675);
+                    float _678 = Float__MUL_(_676, ps);
+                    float _679 = Float__PLUS_(_662, _678);
+                    float _680 = Float_clamp__float(lo, hi, _679);
+                    OrbitCam_set_MINUS_tz_BANG_(cam, _680);
+                    bool _701;
+                    float _687 = Float_abs(tpx);
+                    bool _689 = Float__GT_(_687, 0.5f);
+                    if (_689) {
+                        bool _692 = true;
+                        _701 = _692;
+                    } else {
+                        float _697 = Float_abs(tpy);
+                        bool _699 = Float__GT_(_697, 0.5f);
+                        bool _700 = _699;
+                        _701 = _700;
+                    }
+                    if (_701) {
+                        ca_stop_auto_spin();
+                    } else {
+                        /* () */
+                    }
+                }
+            } else {
+                /* () */
+            }
             if (pan_MINUS_on) {
-                bool* _554 = OrbitCam_panning(cam);
-                bool _555 = Bool_copy(_554);
-                if (_555) {
+                bool* _724 = OrbitCam_panning(cam);
+                bool _725 = Bool_copy(_724);
+                if (_725) {
                     /* let */ {
-                        double* _565 = OrbitCam_prev_MINUS_mx(cam);
-                        double _566 = Double_copy(_565);
-                        double _567 = Double__MINUS_(mx, _566);
-                        float _568 = Double_to_MINUS_float(_567);
-                        float dx = _568;
-                        double* _576 = OrbitCam_prev_MINUS_my(cam);
-                        double _577 = Double_copy(_576);
-                        double _578 = Double__MINUS_(my, _577);
-                        float _579 = Double_to_MINUS_float(_578);
-                        float dy = _579;
-                        float _584 = Float__MUL_(dist, 1.65e-3f);
-                        float ps = _584;
-                        float _589 = Float__MUL_(4.0e-2f, cur_MINUS_gn);
-                        float lo = _589;
-                        float _594 = Float__MUL_(0.96f, cur_MINUS_gn);
-                        float hi = _594;
-                        float* _606 = OrbitCam_tx(cam);
-                        float _607 = Float_copy(_606);
-                        float _614 = Float__MINUS_(0.0f, rx);
-                        float _616 = Float__MUL_(_614, dx);
-                        float _620 = Float__MUL_(ux, dy);
-                        float _621 = Float__PLUS_(_616, _620);
-                        float _623 = Float__MUL_(_621, ps);
-                        float _624 = Float__PLUS_(_607, _623);
-                        float _625 = Float_clamp__float(lo, hi, _624);
-                        OrbitCam_set_MINUS_tx_BANG_(cam, _625);
-                        float* _636 = OrbitCam_ty(cam);
-                        float _637 = Float_copy(_636);
-                        float _644 = Float__MINUS_(0.0f, ry);
-                        float _646 = Float__MUL_(_644, dx);
-                        float _650 = Float__MUL_(uy, dy);
-                        float _651 = Float__PLUS_(_646, _650);
-                        float _653 = Float__MUL_(_651, ps);
-                        float _654 = Float__PLUS_(_637, _653);
-                        float _655 = Float_clamp__float(lo, hi, _654);
-                        OrbitCam_set_MINUS_ty_BANG_(cam, _655);
-                        float* _666 = OrbitCam_tz(cam);
-                        float _667 = Float_copy(_666);
-                        float _674 = Float__MINUS_(0.0f, rz);
-                        float _676 = Float__MUL_(_674, dx);
-                        float _680 = Float__MUL_(uz, dy);
-                        float _681 = Float__PLUS_(_676, _680);
-                        float _683 = Float__MUL_(_681, ps);
-                        float _684 = Float__PLUS_(_667, _683);
-                        float _685 = Float_clamp__float(lo, hi, _684);
-                        OrbitCam_set_MINUS_tz_BANG_(cam, _685);
-                        bool _706;
-                        float _692 = Float_abs(dx);
-                        bool _694 = Float__GT_(_692, 0.5f);
-                        if (_694) {
-                            bool _697 = true;
-                            _706 = _697;
+                        double* _735 = OrbitCam_prev_MINUS_mx(cam);
+                        double _736 = Double_copy(_735);
+                        double _737 = Double__MINUS_(mx, _736);
+                        float _738 = Double_to_MINUS_float(_737);
+                        float dx = _738;
+                        double* _746 = OrbitCam_prev_MINUS_my(cam);
+                        double _747 = Double_copy(_746);
+                        double _748 = Double__MINUS_(my, _747);
+                        float _749 = Double_to_MINUS_float(_748);
+                        float dy = _749;
+                        float _754 = Float__MUL_(dist, 1.65e-3f);
+                        float ps = _754;
+                        float _759 = Float__MUL_(4.0e-2f, cur_MINUS_gn);
+                        float lo = _759;
+                        float _764 = Float__MUL_(0.96f, cur_MINUS_gn);
+                        float hi = _764;
+                        float* _776 = OrbitCam_tx(cam);
+                        float _777 = Float_copy(_776);
+                        float _784 = Float__MINUS_(0.0f, rx);
+                        float _786 = Float__MUL_(_784, dx);
+                        float _790 = Float__MUL_(ux, dy);
+                        float _791 = Float__PLUS_(_786, _790);
+                        float _793 = Float__MUL_(_791, ps);
+                        float _794 = Float__PLUS_(_777, _793);
+                        float _795 = Float_clamp__float(lo, hi, _794);
+                        OrbitCam_set_MINUS_tx_BANG_(cam, _795);
+                        float* _806 = OrbitCam_ty(cam);
+                        float _807 = Float_copy(_806);
+                        float _814 = Float__MINUS_(0.0f, ry);
+                        float _816 = Float__MUL_(_814, dx);
+                        float _820 = Float__MUL_(uy, dy);
+                        float _821 = Float__PLUS_(_816, _820);
+                        float _823 = Float__MUL_(_821, ps);
+                        float _824 = Float__PLUS_(_807, _823);
+                        float _825 = Float_clamp__float(lo, hi, _824);
+                        OrbitCam_set_MINUS_ty_BANG_(cam, _825);
+                        float* _836 = OrbitCam_tz(cam);
+                        float _837 = Float_copy(_836);
+                        float _844 = Float__MINUS_(0.0f, rz);
+                        float _846 = Float__MUL_(_844, dx);
+                        float _850 = Float__MUL_(uz, dy);
+                        float _851 = Float__PLUS_(_846, _850);
+                        float _853 = Float__MUL_(_851, ps);
+                        float _854 = Float__PLUS_(_837, _853);
+                        float _855 = Float_clamp__float(lo, hi, _854);
+                        OrbitCam_set_MINUS_tz_BANG_(cam, _855);
+                        bool _876;
+                        float _862 = Float_abs(dx);
+                        bool _864 = Float__GT_(_862, 0.5f);
+                        if (_864) {
+                            bool _867 = true;
+                            _876 = _867;
                         } else {
-                            float _702 = Float_abs(dy);
-                            bool _704 = Float__GT_(_702, 0.5f);
-                            bool _705 = _704;
-                            _706 = _705;
+                            float _872 = Float_abs(dy);
+                            bool _874 = Float__GT_(_872, 0.5f);
+                            bool _875 = _874;
+                            _876 = _875;
                         }
-                        if (_706) {
+                        if (_876) {
                             ca_stop_auto_spin();
                         } else {
                             /* () */
@@ -13329,133 +13404,133 @@ void OrbitCam_update_BANG_(OrbitCam* cam, float cur_MINUS_gn, double mx, double 
             OrbitCam_set_MINUS_prev_MINUS_mx_BANG_(cam, mx);
             OrbitCam_set_MINUS_prev_MINUS_my_BANG_(cam, my);
             /* let */ {
-                float* _747 = OrbitCam_tx(cam);
-                float _748 = Float_copy(_747);
-                float tx = _748;
-                float* _753 = OrbitCam_ty(cam);
-                float _754 = Float_copy(_753);
-                float ty = _754;
-                float* _759 = OrbitCam_tz(cam);
-                float _760 = Float_copy(_759);
-                float tz = _760;
-                float _765 = Float__PLUS_(tx, ox);
-                float cpx = _765;
-                float _770 = Float__PLUS_(ty, oy);
-                float cpy = _770;
-                float _775 = Float__PLUS_(tz, oz);
-                float cpz = _775;
-                int _781 = max__int(1, width);
-                float _782 = Float_from_MINUS_int(_781);
-                float w_MINUS_f = _782;
-                int _788 = max__int(1, height);
-                float _789 = Float_from_MINUS_int(_788);
-                float h_MINUS_f = _789;
-                float _794 = Float__DIV_(w_MINUS_f, h_MINUS_f);
-                float aspect = _794;
-                bool _810;
+                float* _917 = OrbitCam_tx(cam);
+                float _918 = Float_copy(_917);
+                float tx = _918;
+                float* _923 = OrbitCam_ty(cam);
+                float _924 = Float_copy(_923);
+                float ty = _924;
+                float* _929 = OrbitCam_tz(cam);
+                float _930 = Float_copy(_929);
+                float tz = _930;
+                float _935 = Float__PLUS_(tx, ox);
+                float cpx = _935;
+                float _940 = Float__PLUS_(ty, oy);
+                float cpy = _940;
+                float _945 = Float__PLUS_(tz, oz);
+                float cpz = _945;
+                int _951 = max__int(1, width);
+                float _952 = Float_from_MINUS_int(_951);
+                float w_MINUS_f = _952;
+                int _958 = max__int(1, height);
+                float _959 = Float_from_MINUS_int(_958);
+                float h_MINUS_f = _959;
+                float _964 = Float__DIV_(w_MINUS_f, h_MINUS_f);
+                float aspect = _964;
+                bool _980;
                 if (rmb) {
-                    bool* _803 = OrbitCam_prev_MINUS_rmb(cam);
-                    bool _804 = Bool_copy(_803);
-                    bool _805 = not(_804);
-                    bool _806 = _805;
-                    _810 = _806;
+                    bool* _973 = OrbitCam_prev_MINUS_rmb(cam);
+                    bool _974 = Bool_copy(_973);
+                    bool _975 = not(_974);
+                    bool _976 = _975;
+                    _980 = _976;
                 } else {
-                    bool _809 = false;
-                    _810 = _809;
+                    bool _979 = false;
+                    _980 = _979;
                 }
-                bool just_MINUS_rmb = _810;
-                bool _834;
-                bool _821;
+                bool just_MINUS_rmb = _980;
+                bool _1004;
+                bool _991;
                 if (lmb) {
-                    bool _817 = alt_MINUS_down;
-                    _821 = _817;
+                    bool _987 = alt_MINUS_down;
+                    _991 = _987;
                 } else {
-                    bool _820 = false;
-                    _821 = _820;
+                    bool _990 = false;
+                    _991 = _990;
                 }
-                if (_821) {
-                    bool* _827 = OrbitCam_prev_MINUS_lmb(cam);
-                    bool _828 = Bool_copy(_827);
-                    bool _829 = not(_828);
-                    bool _830 = _829;
-                    _834 = _830;
+                if (_991) {
+                    bool* _997 = OrbitCam_prev_MINUS_lmb(cam);
+                    bool _998 = Bool_copy(_997);
+                    bool _999 = not(_998);
+                    bool _1000 = _999;
+                    _1004 = _1000;
                 } else {
-                    bool _833 = false;
-                    _834 = _833;
+                    bool _1003 = false;
+                    _1004 = _1003;
                 }
-                bool just_MINUS_alt = _834;
-                float _837 = ca_get_brush_tool();
-                float b_MINUS_tool = _837;
-                float _855;
+                bool just_MINUS_alt = _1004;
+                float _1007 = ca_get_brush_tool();
+                float b_MINUS_tool = _1007;
+                float _1025;
                 if (just_MINUS_alt) {
-                    float _843 = 3.0f;
-                    _855 = _843;
+                    float _1013 = 3.0f;
+                    _1025 = _1013;
                 } else {
-                    float _853;
+                    float _1023;
                     if (just_MINUS_rmb) {
-                        float _849 = b_MINUS_tool;
-                        _853 = _849;
+                        float _1019 = b_MINUS_tool;
+                        _1023 = _1019;
                     } else {
-                        float _852 = 0.0f;
-                        _853 = _852;
+                        float _1022 = 0.0f;
+                        _1023 = _1022;
                     }
-                    float _854 = _853;
-                    _855 = _854;
+                    float _1024 = _1023;
+                    _1025 = _1024;
                 }
-                float act = _855;
-                float _862 = Double_to_MINUS_float(mx);
-                float _864 = Float__DIV_(_862, w_MINUS_f);
-                float _866 = Float__MUL_(_864, 2.0f);
-                float _868 = Float__MINUS_(_866, 1.0f);
-                float ndc_MINUS_x = _868;
-                float _876 = Double_to_MINUS_float(my);
-                float _878 = Float__DIV_(_876, h_MINUS_f);
-                float _880 = Float__MUL_(_878, 2.0f);
-                float _881 = Float__MINUS_(1.0f, _880);
-                float ndc_MINUS_y = _881;
+                float act = _1025;
+                float _1032 = Double_to_MINUS_float(mx);
+                float _1034 = Float__DIV_(_1032, w_MINUS_f);
+                float _1036 = Float__MUL_(_1034, 2.0f);
+                float _1038 = Float__MINUS_(_1036, 1.0f);
+                float ndc_MINUS_x = _1038;
+                float _1046 = Double_to_MINUS_float(my);
+                float _1048 = Float__DIV_(_1046, h_MINUS_f);
+                float _1050 = Float__MUL_(_1048, 2.0f);
+                float _1051 = Float__MINUS_(1.0f, _1050);
+                float ndc_MINUS_y = _1051;
                 float tan_MINUS_fov = 0.57735027f;
-                float _895 = Float__MUL_(aspect, tan_MINUS_fov);
-                float _896 = Float__MUL_(ndc_MINUS_x, _895);
-                float _897 = Float__MUL_(rx, _896);
-                float _903 = Float__MUL_(ndc_MINUS_y, tan_MINUS_fov);
-                float _904 = Float__MUL_(ux, _903);
-                float _905 = Float__PLUS_(_897, _904);
-                float _906 = Float__PLUS_(fx, _905);
-                float rdx = _906;
-                float _918 = Float__MUL_(aspect, tan_MINUS_fov);
-                float _919 = Float__MUL_(ndc_MINUS_x, _918);
-                float _920 = Float__MUL_(ry, _919);
-                float _926 = Float__MUL_(ndc_MINUS_y, tan_MINUS_fov);
-                float _927 = Float__MUL_(uy, _926);
-                float _928 = Float__PLUS_(_920, _927);
-                float _929 = Float__PLUS_(fy, _928);
-                float rdy = _929;
-                float _941 = Float__MUL_(aspect, tan_MINUS_fov);
-                float _942 = Float__MUL_(ndc_MINUS_x, _941);
-                float _943 = Float__MUL_(rz, _942);
-                float _949 = Float__MUL_(ndc_MINUS_y, tan_MINUS_fov);
-                float _950 = Float__MUL_(uz, _949);
-                float _951 = Float__PLUS_(_943, _950);
-                float _952 = Float__PLUS_(fz, _951);
-                float rdz = _952;
-                float _959 = Float__MUL_(rdx, rdx);
-                float _964 = Float__MUL_(rdy, rdy);
-                float _968 = Float__MUL_(rdz, rdz);
-                float _969 = Float__PLUS_(_964, _968);
-                float _970 = Float__PLUS_(_959, _969);
-                float _971 = Float_sqrt(_970);
-                float rd_MINUS_l = _971;
-                float _987;
-                bool _977 = Float__GT_(rd_MINUS_l, 1.0e-4f);
-                if (_977) {
-                    float _982 = Float__DIV_(1.0f, rd_MINUS_l);
-                    float _983 = _982;
-                    _987 = _983;
+                float _1065 = Float__MUL_(aspect, tan_MINUS_fov);
+                float _1066 = Float__MUL_(ndc_MINUS_x, _1065);
+                float _1067 = Float__MUL_(rx, _1066);
+                float _1073 = Float__MUL_(ndc_MINUS_y, tan_MINUS_fov);
+                float _1074 = Float__MUL_(ux, _1073);
+                float _1075 = Float__PLUS_(_1067, _1074);
+                float _1076 = Float__PLUS_(fx, _1075);
+                float rdx = _1076;
+                float _1088 = Float__MUL_(aspect, tan_MINUS_fov);
+                float _1089 = Float__MUL_(ndc_MINUS_x, _1088);
+                float _1090 = Float__MUL_(ry, _1089);
+                float _1096 = Float__MUL_(ndc_MINUS_y, tan_MINUS_fov);
+                float _1097 = Float__MUL_(uy, _1096);
+                float _1098 = Float__PLUS_(_1090, _1097);
+                float _1099 = Float__PLUS_(fy, _1098);
+                float rdy = _1099;
+                float _1111 = Float__MUL_(aspect, tan_MINUS_fov);
+                float _1112 = Float__MUL_(ndc_MINUS_x, _1111);
+                float _1113 = Float__MUL_(rz, _1112);
+                float _1119 = Float__MUL_(ndc_MINUS_y, tan_MINUS_fov);
+                float _1120 = Float__MUL_(uz, _1119);
+                float _1121 = Float__PLUS_(_1113, _1120);
+                float _1122 = Float__PLUS_(fz, _1121);
+                float rdz = _1122;
+                float _1129 = Float__MUL_(rdx, rdx);
+                float _1134 = Float__MUL_(rdy, rdy);
+                float _1138 = Float__MUL_(rdz, rdz);
+                float _1139 = Float__PLUS_(_1134, _1138);
+                float _1140 = Float__PLUS_(_1129, _1139);
+                float _1141 = Float_sqrt(_1140);
+                float rd_MINUS_l = _1141;
+                float _1157;
+                bool _1147 = Float__GT_(rd_MINUS_l, 1.0e-4f);
+                if (_1147) {
+                    float _1152 = Float__DIV_(1.0f, rd_MINUS_l);
+                    float _1153 = _1152;
+                    _1157 = _1153;
                 } else {
-                    float _986 = 1.0f;
-                    _987 = _986;
+                    float _1156 = 1.0f;
+                    _1157 = _1156;
                 }
-                float inv_MINUS_rd = _987;
+                float inv_MINUS_rd = _1157;
                 OrbitCam_set_MINUS_prev_MINUS_lmb_BANG_(cam, lmb);
                 OrbitCam_set_MINUS_prev_MINUS_rmb_BANG_(cam, rmb);
                 OrbitCam_set_MINUS_px_BANG_(cam, cpx);
@@ -13467,18 +13542,18 @@ void OrbitCam_update_BANG_(OrbitCam* cam, float cur_MINUS_gn, double mx, double 
                 OrbitCam_set_MINUS_rx_BANG_(cam, rx);
                 OrbitCam_set_MINUS_ry_BANG_(cam, ry);
                 OrbitCam_set_MINUS_rz_BANG_(cam, rz);
-                float _1042 = Float__MUL_(rdx, inv_MINUS_rd);
-                float _1044 = Float__MUL_(_1042, dist);
-                float _1045 = Float__PLUS_(cpx, _1044);
-                OrbitCam_set_MINUS_poke_MINUS_x_BANG_(cam, _1045);
-                float _1055 = Float__MUL_(rdy, inv_MINUS_rd);
-                float _1057 = Float__MUL_(_1055, dist);
-                float _1058 = Float__PLUS_(cpy, _1057);
-                OrbitCam_set_MINUS_poke_MINUS_y_BANG_(cam, _1058);
-                float _1068 = Float__MUL_(rdz, inv_MINUS_rd);
-                float _1070 = Float__MUL_(_1068, dist);
-                float _1071 = Float__PLUS_(cpz, _1070);
-                OrbitCam_set_MINUS_poke_MINUS_z_BANG_(cam, _1071);
+                float _1212 = Float__MUL_(rdx, inv_MINUS_rd);
+                float _1214 = Float__MUL_(_1212, dist);
+                float _1215 = Float__PLUS_(cpx, _1214);
+                OrbitCam_set_MINUS_poke_MINUS_x_BANG_(cam, _1215);
+                float _1225 = Float__MUL_(rdy, inv_MINUS_rd);
+                float _1227 = Float__MUL_(_1225, dist);
+                float _1228 = Float__PLUS_(cpy, _1227);
+                OrbitCam_set_MINUS_poke_MINUS_y_BANG_(cam, _1228);
+                float _1238 = Float__MUL_(rdz, inv_MINUS_rd);
+                float _1240 = Float__MUL_(_1238, dist);
+                float _1241 = Float__PLUS_(cpz, _1240);
+                OrbitCam_set_MINUS_poke_MINUS_z_BANG_(cam, _1241);
                 OrbitCam_set_MINUS_poke_MINUS_act_BANG_(cam, act);
             }
         }
@@ -17103,90 +17178,119 @@ void app_MINUS_tick(AppState* st) {
             int h = _206;
             int _209 = ca_ui_mouse_over();
             int ui_MINUS_over = _209;
-            bool _228;
-            bool _215 = Int__EQ_(ui_MINUS_over, 0);
-            if (_215) {
-                int _221 = glfwGetMouseButton(win, 0);
-                bool _223 = Int__EQ_(_221, GLFW_PRESS);
-                bool _224 = _223;
-                _228 = _224;
+            int _212 = ca_two_finger_active();
+            int two_MINUS_touch = _212;
+            bool _242;
+            bool _218 = Int__EQ_(ui_MINUS_over, 0);
+            if (_218) {
+                bool _237;
+                bool _224 = Int__EQ_(two_MINUS_touch, 0);
+                if (_224) {
+                    int _230 = glfwGetMouseButton(win, 0);
+                    bool _232 = Int__EQ_(_230, GLFW_PRESS);
+                    bool _233 = _232;
+                    _237 = _233;
+                } else {
+                    bool _236 = false;
+                    _237 = _236;
+                }
+                bool _238 = _237;
+                _242 = _238;
             } else {
-                bool _227 = false;
-                _228 = _227;
+                bool _241 = false;
+                _242 = _241;
             }
-            bool lmb = _228;
-            bool _247;
-            bool _234 = Int__EQ_(ui_MINUS_over, 0);
-            if (_234) {
-                int _240 = glfwGetMouseButton(win, 1);
-                bool _242 = Int__EQ_(_240, GLFW_PRESS);
-                bool _243 = _242;
-                _247 = _243;
+            bool lmb = _242;
+            bool _272;
+            bool _248 = Int__EQ_(ui_MINUS_over, 0);
+            if (_248) {
+                bool _267;
+                bool _254 = Int__EQ_(two_MINUS_touch, 0);
+                if (_254) {
+                    int _260 = glfwGetMouseButton(win, 1);
+                    bool _262 = Int__EQ_(_260, GLFW_PRESS);
+                    bool _263 = _262;
+                    _267 = _263;
+                } else {
+                    bool _266 = false;
+                    _267 = _266;
+                }
+                bool _268 = _267;
+                _272 = _268;
             } else {
-                bool _246 = false;
-                _247 = _246;
+                bool _271 = false;
+                _272 = _271;
             }
-            bool rmb = _247;
-            bool _266;
-            bool _253 = Int__EQ_(ui_MINUS_over, 0);
-            if (_253) {
-                int _259 = glfwGetMouseButton(win, 2);
-                bool _261 = Int__EQ_(_259, GLFW_PRESS);
-                bool _262 = _261;
-                _266 = _262;
+            bool rmb = _272;
+            bool _302;
+            bool _278 = Int__EQ_(ui_MINUS_over, 0);
+            if (_278) {
+                bool _297;
+                bool _284 = Int__EQ_(two_MINUS_touch, 0);
+                if (_284) {
+                    int _290 = glfwGetMouseButton(win, 2);
+                    bool _292 = Int__EQ_(_290, GLFW_PRESS);
+                    bool _293 = _292;
+                    _297 = _293;
+                } else {
+                    bool _296 = false;
+                    _297 = _296;
+                }
+                bool _298 = _297;
+                _302 = _298;
             } else {
-                bool _265 = false;
-                _266 = _265;
+                bool _301 = false;
+                _302 = _301;
             }
-            bool mmb = _266;
-            int _271 = ca_mod_shift(win);
-            bool _273 = _DIV__EQ___int(_271, 0);
-            bool shift_MINUS_down = _273;
-            int _278 = ca_mod_alt(win);
-            bool _280 = _DIV__EQ___int(_278, 0);
-            bool alt_MINUS_down = _280;
-            int _283 = ca_ui_auto_spin();
-            int auto_MINUS_spin = _283;
-            int _286 = ca_consume_recenter();
-            int recenter = _286;
-            float _289 = ca_consume_scroll();
-            float wheel = _289;
-            float _293 = ca_gpu_grid_n(gpu);
-            float cur_MINUS_gn = _293;
-            int _300 = max__int(1, w);
-            float _301 = Float_from_MINUS_int(_300);
-            int _306 = max__int(1, h);
-            float _307 = Float_from_MINUS_int(_306);
-            float _308 = Float__DIV_(_301, _307);
-            float aspect = _308;
+            bool mmb = _302;
+            int _307 = ca_mod_shift(win);
+            bool _309 = _DIV__EQ___int(_307, 0);
+            bool shift_MINUS_down = _309;
+            int _314 = ca_mod_alt(win);
+            bool _316 = _DIV__EQ___int(_314, 0);
+            bool alt_MINUS_down = _316;
+            int _319 = ca_ui_auto_spin();
+            int auto_MINUS_spin = _319;
+            int _322 = ca_consume_recenter();
+            int recenter = _322;
+            float _325 = ca_consume_scroll();
+            float wheel = _325;
+            float _329 = ca_gpu_grid_n(gpu);
+            float cur_MINUS_gn = _329;
+            int _336 = max__int(1, w);
+            float _337 = Float_from_MINUS_int(_336);
+            int _342 = max__int(1, h);
+            float _343 = Float_from_MINUS_int(_342);
+            float _344 = Float__DIV_(_337, _343);
+            float aspect = _344;
             OrbitCam_update_BANG_(cam, cur_MINUS_gn, mx, my, lmb, rmb, mmb, shift_MINUS_down, alt_MINUS_down, auto_MINUS_spin, recenter, wheel, fdt, w, h);
-            float* _334 = OrbitCam_px(cam);
-            float _335 = Float_copy(_334);
-            float* _339 = OrbitCam_py(cam);
-            float _340 = Float_copy(_339);
-            float* _344 = OrbitCam_pz(cam);
-            float _345 = Float_copy(_344);
-            float* _349 = OrbitCam_fx(cam);
-            float _350 = Float_copy(_349);
-            float* _354 = OrbitCam_fy(cam);
-            float _355 = Float_copy(_354);
-            float* _359 = OrbitCam_fz(cam);
-            float _360 = Float_copy(_359);
-            float* _364 = OrbitCam_rx(cam);
-            float _365 = Float_copy(_364);
-            float* _369 = OrbitCam_ry(cam);
-            float _370 = Float_copy(_369);
-            float* _374 = OrbitCam_rz(cam);
-            float _375 = Float_copy(_374);
-            float* _382 = OrbitCam_poke_MINUS_x(cam);
-            float _383 = Float_copy(_382);
-            float* _387 = OrbitCam_poke_MINUS_y(cam);
-            float _388 = Float_copy(_387);
-            float* _392 = OrbitCam_poke_MINUS_z(cam);
-            float _393 = Float_copy(_392);
-            float* _397 = OrbitCam_poke_MINUS_act(cam);
-            float _398 = Float_copy(_397);
-            ca_gpu_frame(gpu, surf, _335, _340, _345, _350, _355, _360, _365, _370, _375, aspect, t_MINUS_sec, fdt, _383, _388, _393, _398, fps);
+            float* _370 = OrbitCam_px(cam);
+            float _371 = Float_copy(_370);
+            float* _375 = OrbitCam_py(cam);
+            float _376 = Float_copy(_375);
+            float* _380 = OrbitCam_pz(cam);
+            float _381 = Float_copy(_380);
+            float* _385 = OrbitCam_fx(cam);
+            float _386 = Float_copy(_385);
+            float* _390 = OrbitCam_fy(cam);
+            float _391 = Float_copy(_390);
+            float* _395 = OrbitCam_fz(cam);
+            float _396 = Float_copy(_395);
+            float* _400 = OrbitCam_rx(cam);
+            float _401 = Float_copy(_400);
+            float* _405 = OrbitCam_ry(cam);
+            float _406 = Float_copy(_405);
+            float* _410 = OrbitCam_rz(cam);
+            float _411 = Float_copy(_410);
+            float* _418 = OrbitCam_poke_MINUS_x(cam);
+            float _419 = Float_copy(_418);
+            float* _423 = OrbitCam_poke_MINUS_y(cam);
+            float _424 = Float_copy(_423);
+            float* _428 = OrbitCam_poke_MINUS_z(cam);
+            float _429 = Float_copy(_428);
+            float* _433 = OrbitCam_poke_MINUS_act(cam);
+            float _434 = Float_copy(_433);
+            ca_gpu_frame(gpu, surf, _371, _376, _381, _386, _391, _396, _401, _406, _411, aspect, t_MINUS_sec, fdt, _419, _424, _429, _434, fps);
         }
     }
 }
@@ -17391,7 +17495,7 @@ int main(int argc, char** argv) {
                                 }
                                 _334 = _333;
                             }
-                            else UNHANDLED("main.carp", 175);
+                            else UNHANDLED("main.carp", 177);
                             int _335 = _334;
                             _336 = _335;
                         }

@@ -3,8 +3,10 @@
 ;; Orthonormal 3D Workshop Camera: Orbit, Shift+LMB / MMB Pan & 3D Ray Brush
 ;; =============================================================================
 
-(register ca-stop-auto-spin (Fn [] ()) "ca_stop_auto_spin")
+(register ca-stop-auto-spin (Fn [] ())    "ca_stop_auto_spin")
 (register ca-brush-tool     (Fn [] Float) "ca_get_brush_tool")
+(register ca-touch-pan-x    (Fn [] Float) "ca_consume_touch_pan_x")
+(register ca-touch-pan-y    (Fn [] Float) "ca_consume_touch_pan_y")
 
 (deftype OrbitCam [
   yaw      Float
@@ -110,8 +112,21 @@
               rz    (* fx inv-r)
               ux    (- (* ry fz) (* rz fy))
               uy    (- (* rz fx) (* rx fz))
-              uz    (- (* rx fy) (* ry fx))]
+              uz    (- (* rx fy) (* ry fx))
+              tpx   (ca-touch-pan-x)
+              tpy   (ca-touch-pan-y)]
           (do
+            (when (or (> (Float.abs tpx) 0.001f) (> (Float.abs tpy) 0.001f))
+              (let [ps (* dist 0.00165f)
+                    lo (* 0.04f cur-gn)
+                    hi (* 0.96f cur-gn)]
+                (do
+                  (OrbitCam.set-tx! cam (Float.clamp lo hi (+ @(OrbitCam.tx cam) (* (+ (* (- 0.0f rx) tpx) (* ux tpy)) ps))))
+                  (OrbitCam.set-ty! cam (Float.clamp lo hi (+ @(OrbitCam.ty cam) (* (+ (* (- 0.0f ry) tpx) (* uy tpy)) ps))))
+                  (OrbitCam.set-tz! cam (Float.clamp lo hi (+ @(OrbitCam.tz cam) (* (+ (* (- 0.0f rz) tpx) (* uz tpy)) ps))))
+                  (when (or (> (Float.abs tpx) 0.5f) (> (Float.abs tpy) 0.5f))
+                    (ca-stop-auto-spin)))))
+
             (if pan-on
               (do
                 (when @(OrbitCam.panning cam)

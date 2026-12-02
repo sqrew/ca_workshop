@@ -33,12 +33,13 @@
     * { box-sizing: border-box; }
     html, body {
       margin: 0; padding: 0; width: 100%; height: 100%;
-      overflow: hidden; background: #040811; color: var(--text);
+      overflow: hidden; overscroll-behavior: none;
+      background: #040811; color: var(--text);
       font-family: var(--sans); user-select: none;
     }
     canvas#canvas {
       position: fixed; inset: 0; width: 100vw; height: 100vh;
-      display: block; outline: none;
+      display: block; outline: none; touch-action: none;
     }
 
     /* Boot / No-WebGPU Banner */
@@ -1148,6 +1149,50 @@ fn step_cell(ctx: CellCtx) -> vec4<f32> {
       const modBits = (e.shiftKey ? 1 : 0) | (e.altKey ? 2 : 0);
       caParam(35, modBits);
     });
+
+    // Mobile / Touchscreen: 2-Finger Pinch-Zoom + 2-Finger Midpoint Pan
+    // (1-finger orbit is handled natively by Emscripten GLFW primaryTouchId -> LMB)
+    const cvsEl = document.getElementById("canvas");
+    let prevPinchDist = 0;
+    let prevPinchMidX = 0;
+    let prevPinchMidY = 0;
+
+    function syncTwoFingerSeed(touches) {
+      if (touches.length >= 2) {
+        const dx = touches[1].clientX - touches[0].clientX;
+        const dy = touches[1].clientY - touches[0].clientY;
+        prevPinchDist = Math.hypot(dx, dy);
+        prevPinchMidX = 0.5 * (touches[0].clientX + touches[1].clientX);
+        prevPinchMidY = 0.5 * (touches[0].clientY + touches[1].clientY);
+        caParam(37, 1);
+      } else {
+        prevPinchDist = 0;
+        caParam(37, 0);
+      }
+    }
+
+    cvsEl.addEventListener("touchstart", e => syncTwoFingerSeed(e.touches), { passive: true });
+    cvsEl.addEventListener("touchmove", e => {
+      if (e.touches.length >= 2) {
+        const dx   = e.touches[1].clientX - e.touches[0].clientX;
+        const dy   = e.touches[1].clientY - e.touches[0].clientY;
+        const dist = Math.hypot(dx, dy);
+        const midX = 0.5 * (e.touches[0].clientX + e.touches[1].clientX);
+        const midY = 0.5 * (e.touches[0].clientY + e.touches[1].clientY);
+
+        if (prevPinchDist > 8) {
+          const dRatio = (dist - prevPinchDist) / Math.max(24, prevPinchDist);
+          caParam(36, dRatio / 0.115);
+          caParam(38, midX - prevPinchMidX);
+          caParam(39, midY - prevPinchMidY);
+        }
+        prevPinchDist = dist;
+        prevPinchMidX = midX;
+        prevPinchMidY = midY;
+      }
+    }, { passive: true });
+    cvsEl.addEventListener("touchend",    e => syncTwoFingerSeed(e.touches), { passive: true });
+    cvsEl.addEventListener("touchcancel", e => syncTwoFingerSeed(e.touches), { passive: true });
 
     function syncCanvasSize() {
       const w = window.innerWidth, h = window.innerHeight;

@@ -82,8 +82,11 @@ static int      g_ui_mouse_over    = 0;
 static int      g_ui_auto_spin     = 1;
 static int      g_cam_recenter     = 0;
 static int      g_js_mod_keys      = 0;
-static int      g_ui_pending_cmd   = 0; /* 1=reset, 2=spark_center, 4=step_1, 5=bookmark, 6=restore, 7=recenter */
-static float    g_scroll_delta     = 0.0f;
+static int      g_ui_pending_cmd    = 0; /* 1=reset, 2=spark_center, 4=step_1, 5=bookmark, 6=restore, 7=recenter */
+static float    g_scroll_delta      = 0.0f;
+static int      g_two_finger_active = 0;
+static float    g_touch_pan_dx      = 0.0f;
+static float    g_touch_pan_dy      = 0.0f;
 
 static char     g_pending_wgsl[32768] = {0};
 static bool     g_custom_wgsl_dirty   = false;
@@ -270,9 +273,22 @@ static float ca_consume_scroll(void) {
     return d;
 }
 
-static int   ca_ui_mouse_over(void)   { return g_ui_mouse_over; }
-static int   ca_ui_auto_spin(void)    { return g_ui_auto_spin; }
-static float ca_get_brush_tool(void)  { return g_ui_brush_tool; }
+static int   ca_ui_mouse_over(void)     { return g_ui_mouse_over; }
+static int   ca_ui_auto_spin(void)      { return g_ui_auto_spin; }
+static int   ca_two_finger_active(void) { return g_two_finger_active; }
+static float ca_get_brush_tool(void)    { return g_ui_brush_tool; }
+
+static float ca_consume_touch_pan_x(void) {
+    float d = g_touch_pan_dx;
+    g_touch_pan_dx = 0.0f;
+    return d;
+}
+
+static float ca_consume_touch_pan_y(void) {
+    float d = g_touch_pan_dy;
+    g_touch_pan_dy = 0.0f;
+    return d;
+}
 
 static int ca_consume_recenter(void) {
     int r = g_cam_recenter;
@@ -337,6 +353,10 @@ static void ca_set_param_internal(int id, float val) {
         case 33: g_ui_mouse_over    = (val > 0.5f) ? 1 : 0; break;
         case 34: g_ui_auto_spin     = (val > 0.5f) ? 1 : 0; break;
         case 35: g_js_mod_keys      = (int)(val + 0.5f); break;
+        case 36: g_scroll_delta    += val; break;
+        case 37: g_two_finger_active = (val > 0.5f) ? 1 : 0; if (!g_two_finger_active) { g_touch_pan_dx = 0.0f; g_touch_pan_dy = 0.0f; } break;
+        case 38: g_touch_pan_dx    += val; break;
+        case 39: g_touch_pan_dy    += val; break;
         default: break;
     }
 }
