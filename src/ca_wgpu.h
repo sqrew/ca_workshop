@@ -22,8 +22,9 @@
 /* ============================================================================
  * Live JS <-> Carp / C99 Parameter Bridge
  * ============================================================================ */
-static uint32_t g_max_arena_n    = 1024u;
-static bool     g_high_vram_pool = true;
+static uint32_t g_max_arena_n     = 1024u;
+static bool     g_high_vram_pool  = true;
+static bool     g_ultra_vram_pool = false;
 static uint32_t g_ui_grid_n      = CA_DEFAULT_GRID_N; /* Boot at 128^3 sparse bricks */
 static float    g_ui_dt          = 0.25f;
 static float    g_ui_tick_hz     = 8.0f;   /* Rhythmic 8 gen/s default for discrete fractals; 60 = full rate */
@@ -170,8 +171,9 @@ static WGPUContext* ca_create_context(void) {
         req.maxStorageBufferBindingSize = (sup.maxStorageBufferBindingSize < want_bytes) ? sup.maxStorageBufferBindingSize : want_bytes;
         eff_store = req.maxStorageBufferBindingSize;
     }
-    g_high_vram_pool = (eff_buf >= 268435456ull && eff_store >= 268435456ull);
-    g_max_arena_n    = 1024u;
+    g_high_vram_pool  = (eff_buf >= 268435456ull && eff_store >= 268435456ull);
+    g_ultra_vram_pool = (eff_buf >= 536870912ull && eff_store >= 536870912ull);
+    g_max_arena_n     = 1024u;
 
     DeviceResult dr = {0};
     WGPURequestDeviceCallbackInfo device_cb = {
@@ -455,9 +457,11 @@ typedef struct CAGPU {
     WGPUComputePipeline p_brick_gc;
     WGPUComputePipeline p_brick_dilate;
     WGPUComputePipeline p_bm_op;
+    WGPUComputePipeline p_sync_indirect;
     WGPURenderPipelineWrapper* p_raymarch;
 
     WGPUBindGroup bg_nav_init;
+    WGPUBindGroup bg_sync_indirect;
     WGPUBindGroup bg_seed_scan[2];
     WGPUBindGroup bg_nav_prep[2];
     WGPUBindGroup bg_init[2];
@@ -638,8 +642,28 @@ static void ca_dispatch_indirect(WGPUCommandEncoder enc, WGPUComputePipeline pip
     wgpuComputePassEncoderRelease(pass);
 }
 
+static const char* k_sync_indirect_wgsl =
+    "@group(0) @binding(0) var<storage, read> nav_in: array<u32>;\n"
+    "@group(0) @binding(1) var<storage, read_write> ind_out: array<u32>;\n"
+    "@compute @workgroup_size(2, 1, 1)\n"
+    "fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {\n"
+    "  let off = lid.x * 4u;\n"
+    "  let cnt = nav_in[off];\n"
+    "  if (cnt <= 65535u) {\n"
+    "    ind_out[off + 0u] = cnt;\n"
+    "    ind_out[off + 1u] = 1u;\n"
+    "    ind_out[off + 2u] = 1u;\n"
+    "    ind_out[off + 3u] = cnt;\n"
+    "  } else {\n"
+    "    ind_out[off + 0u] = (cnt + 63u) >> 6u;\n"
+    "    ind_out[off + 1u] = 64u;\n"
+    "    ind_out[off + 2u] = 1u;\n"
+    "    ind_out[off + 3u] = cnt;\n"
+    "  }\n"
+    "}\n";
+
 static void ca_sync_indirect(CAGPU* w, WGPUCommandEncoder enc) {
-    wgpuCommandEncoderCopyBufferToBuffer(enc, w->brick_nav, 0, w->indirect_buf, 0, 32ull);
+    ca_dispatch_3d(enc, w->p_sync_indirect, w->bg_sync_indirect, 1u, 1u, 1u);
 }
 
 static uint32_t ca_nav_init_wgs(const CAGPU* w) {
@@ -702,8 +726,8 @@ static void ca_record_mip_upload(CAGPU* w, WGPUCommandEncoder enc) {
 }
 
 static void ca_record_pool_clear(CAGPU* w, WGPUCommandEncoder enc) {
-    wgpuCommandEncoderClearBuffer(enc, w->state_a,      0, w->pool_voxels * 16ull);
-    wgpuCommandEncoderClearBuffer(enc, w->state_b,      0, w->pool_voxels * 16ull);
+    wgpuCommandEncoderClearBuffer(enc, w->state_a,      0, w->pool_voxels * 8ull);
+    wgpuCommandEncoderClearBuffer(enc, w->state_b,      0, w->pool_voxels * 8ull);
     wgpuCommandEncoderClearBuffer(enc, w->mip_pack_buf, 0, (uint64_t)w->mip_total_elems * 8ull);
 }
 
@@ -876,7 +900,7 @@ static bool ca_ensure_bookmark_alloc(CAGPU* w) {
     WGPUBufferUsage uni_use  = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
 
     w->bm_meta = ca_make_buf(w->ctx, (uint64_t)(16u + w->bm_cap) * sizeof(uint32_t), rw_store, NULL);
-    w->bm_pool = ca_make_buf(w->ctx, (uint64_t)w->bm_cap * 512ull * 16ull, rw_store, NULL);
+    w->bm_pool = ca_make_buf(w->ctx, (uint64_t)w->bm_cap * 512ull * 8ull, rw_store, NULL);
     if (!w->bm_meta || !w->bm_pool) {
         ca_free_bookmark(w);
         return false;
@@ -942,6 +966,7 @@ static bool ca_record_bookmark_restore(CAGPU* w, WGPUCommandEncoder enc) {
 
 static void ca_gpu_free_grid(CAGPU* w) {
     ca_release_bg(&w->bg_nav_init);
+    ca_release_bg(&w->bg_sync_indirect);
     for (int p = 0; p < 2; ++p) {
         ca_release_bg(&w->bg_seed_scan[p]);
         ca_release_bg(&w->bg_nav_prep[p]);
@@ -979,16 +1004,19 @@ static bool ca_gpu_alloc_grid(CAGPU* w, uint32_t grid_n) {
     w->pt_dim        = grid_n >> 3u;
     w->pt_voxels     = w->pt_dim * w->pt_dim * w->pt_dim;
     w->max_bricks    = (grid_n <= 64u)  ? 512u :
-                       ((grid_n <= 128u) ? 4096u : (g_high_vram_pool ? 32768u : 16384u));
+                       ((grid_n <= 128u) ? 4096u :
+                       ((grid_n <= 256u) ? (g_high_vram_pool ? 32768u : 16384u) :
+                       ((grid_n <= 512u) ? (g_high_vram_pool ? 65536u : 32768u) :
+                                           (g_ultra_vram_pool ? 131072u : (g_high_vram_pool ? 65536u : 32768u)))));
     w->pool_voxels   = (uint64_t)w->max_bricks * 512ull;
     w->nav_u32s      = 16u + 4u * w->max_bricks + w->pt_voxels;
     w->coarse_dim    = (grid_n <= 64u) ? 64u : 128u;
-    w->bm_cap        = (grid_n <= 64u) ? 512u : ((grid_n <= 128u) ? 4096u : (g_high_vram_pool ? 16384u : 8192u));
+    w->bm_cap        = (grid_n <= 64u) ? 512u : ((grid_n <= 128u) ? 4096u : (g_high_vram_pool ? 32768u : 16384u));
     w->active_bricks = 0u;
     w->pool_full     = 0u;
 
-    uint32_t ag     = (w->max_bricks <= 512u) ? 8u : ((w->max_bricks <= 4096u) ? 16u : 32u);
-    uint32_t ash    = (w->max_bricks <= 512u) ? 3u : ((w->max_bricks <= 4096u) ? 4u : 5u);
+    uint32_t ag     = (w->max_bricks <= 512u) ? 8u : ((w->max_bricks <= 4096u) ? 16u : ((w->max_bricks <= 32768u) ? 32u : 64u));
+    uint32_t ash    = (w->max_bricks <= 512u) ? 3u : ((w->max_bricks <= 4096u) ? 4u : ((w->max_bricks <= 32768u) ? 5u : 6u));
     uint32_t az     = w->max_bricks >> (ash * 2u);
     w->atlas_dim_xy = ag * 10u;
     w->atlas_dim_z  = az * 10u;
@@ -1008,8 +1036,8 @@ static bool ca_gpu_alloc_grid(CAGPU* w, uint32_t grid_n) {
     WGPUBufferUsage uni_use  = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
 
     w->brick_nav    = ca_make_buf(ctx, (uint64_t)w->nav_u32s * sizeof(uint32_t), rw_store, NULL);
-    w->state_a      = ca_make_buf(ctx, w->pool_voxels * 16ull, rw_store, NULL);
-    w->state_b      = ca_make_buf(ctx, w->pool_voxels * 16ull, rw_store, NULL);
+    w->state_a      = ca_make_buf(ctx, w->pool_voxels * 8ull, rw_store, NULL);
+    w->state_b      = ca_make_buf(ctx, w->pool_voxels * 8ull, rw_store, NULL);
     w->mip_pack_buf = ca_make_buf(ctx, (uint64_t)w->mip_total_elems * 8ull, rw_store, NULL);
     if (!w->brick_nav || !w->state_a || !w->state_b || !w->mip_pack_buf) return false;
 
@@ -1042,13 +1070,13 @@ static bool ca_gpu_alloc_grid(CAGPU* w, uint32_t grid_n) {
         .usage         = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_StorageBinding | WGPUTextureUsage_CopyDst,
         .dimension     = WGPUTextureDimension_3D,
         .size          = {w->atlas_dim_xy, w->atlas_dim_xy, w->atlas_dim_z},
-        .format        = WGPUTextureFormat_RGBA16Float,
+        .format        = WGPUTextureFormat_RGBA8Unorm,
         .mipLevelCount = 1,
         .sampleCount   = 1,
     };
     w->atlas_tex = wgpuDeviceCreateTexture(ctx->device, &atd);
     WGPUTextureViewDescriptor atvd = {
-        .format          = WGPUTextureFormat_RGBA16Float,
+        .format          = WGPUTextureFormat_RGBA8Unorm,
         .dimension       = WGPUTextureViewDimension_3D,
         .baseMipLevel    = 0,
         .mipLevelCount   = 1,
@@ -1086,6 +1114,12 @@ static bool ca_gpu_alloc_grid(CAGPU* w, uint32_t grid_n) {
         {.binding = 3, .textureView = w->atlas_view},
     };
     w->bg_nav_init = ca_make_cbg(ctx, w->p_nav_init, e_ninit, 4);
+
+    WGPUBindGroupEntry e_sind[2] = {
+        {.binding = 0, .buffer = w->brick_nav,    .size = WGPU_WHOLE_SIZE},
+        {.binding = 1, .buffer = w->indirect_buf, .size = WGPU_WHOLE_SIZE},
+    };
+    w->bg_sync_indirect = ca_make_cbg(ctx, w->p_sync_indirect, e_sind, 2);
 
     WGPUBuffer states[2] = {w->state_a, w->state_b};
     for (int p = 0; p < 2; ++p) {
@@ -1198,7 +1232,7 @@ static bool ca_gpu_alloc_grid(CAGPU* w, uint32_t grid_n) {
         .entries    = e_rm,
     };
     w->bg_raymarch = wgpuDeviceCreateBindGroup(ctx->device, &rdesc);
-    return w->bg_raymarch != NULL && w->bg_nav_init != NULL && w->bg_step_default[0] != NULL;
+    return w->bg_raymarch != NULL && w->bg_nav_init != NULL && w->bg_sync_indirect != NULL && w->bg_step_default[0] != NULL;
 }
 
 static void ca_fill_uni_array(CAGPU* w, float u[CA_UNI_FLOATS],
@@ -1303,7 +1337,7 @@ static CAGPU* ca_gpu_create_from_table(WGPUContext* ctx, const char* surf_fmt) {
 
     WGPUBufferUsage rw_store = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
     WGPUBufferUsage uni_use  = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-    WGPUBufferUsage ind_use  = WGPUBufferUsage_Indirect | WGPUBufferUsage_CopyDst;
+    WGPUBufferUsage ind_use  = WGPUBufferUsage_Indirect | WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
 
     uint32_t init_ind[8] = {0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u};
     w->sim_uni[0]   = ca_make_buf(ctx, CA_UNI_FLOATS * sizeof(float), uni_use, NULL);
@@ -1347,13 +1381,14 @@ static CAGPU* ca_gpu_create_from_table(WGPUContext* ctx, const char* surf_fmt) {
     w->p_pack_atlas   = wgpu_create_compute_pipeline(ctx, g_shader_table[CA_SH_PACK_ATLAS],   "cs_main");
     w->p_mip_down     = wgpu_create_compute_pipeline(ctx, g_shader_table[CA_SH_MIP_DOWN],     "cs_main");
     w->p_brick_gc     = wgpu_create_compute_pipeline(ctx, g_shader_table[CA_SH_BRICK_GC],     "cs_main");
-    w->p_brick_dilate = wgpu_create_compute_pipeline(ctx, g_shader_table[CA_SH_BRICK_DILATE], "cs_main");
-    w->p_bm_op        = wgpu_create_compute_pipeline(ctx, g_shader_table[CA_SH_BM_OP],        "cs_main");
-    w->p_raymarch     = wgpu_create_render_pipeline_str(ctx, g_shader_table[CA_SH_RAYMARCH],  "vs_main", "fs_main", surf_fmt);
+    w->p_brick_dilate  = wgpu_create_compute_pipeline(ctx, g_shader_table[CA_SH_BRICK_DILATE], "cs_main");
+    w->p_bm_op         = wgpu_create_compute_pipeline(ctx, g_shader_table[CA_SH_BM_OP],        "cs_main");
+    w->p_sync_indirect = wgpu_create_compute_pipeline(ctx, k_sync_indirect_wgsl,               "cs_main");
+    w->p_raymarch      = wgpu_create_render_pipeline_str(ctx, g_shader_table[CA_SH_RAYMARCH],  "vs_main", "fs_main", surf_fmt);
 
     if (!w->p_nav_init || !w->p_seed_scan || !w->p_nav_prep || !w->p_init || !w->p_poke ||
         !w->p_step_default || !w->p_pack_atlas || !w->p_mip_down || !w->p_brick_gc ||
-        !w->p_brick_dilate || !w->p_bm_op || !w->p_raymarch) {
+        !w->p_brick_dilate || !w->p_bm_op || !w->p_sync_indirect || !w->p_raymarch) {
         printf("CAGPU pipeline compile error: %s\n", wgpu_last_error());
         return NULL;
     }

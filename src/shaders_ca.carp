@@ -13,8 +13,8 @@
   (def step-bindings-and-sdk
     "
 @group(0) @binding(0) var<uniform> u: SimParams;
-@group(0) @binding(1) var<storage, read> state_in: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> state_out: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> state_in: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read_write> state_out: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read> nav_in: array<u32>;
 @group(0) @binding(4) var vol_tex: texture_3d<f32>;
 @group(0) @binding(5) var vol_samp: sampler;
@@ -219,12 +219,13 @@ fn sanitize_state(v: vec4<f32>) -> vec4<f32> {
 @compute @workgroup_size(8, 8, 4)
 fn cs_main(
   @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(workgroup_id)        wid: vec3<u32>
+  @builtin(workgroup_id)        wid: vec3<u32>,
+  @builtin(num_workgroups)      nwg: vec3<u32>
 ) {
   // Keep all 9 bind-group entries statically reachable under WebGPU auto-layout
   if (u.u0.x < -1.0) {
     let keep = sample_world_lod(vol_tex, atlas_tex, page_tex, vol_samp, atlas_samp, vec3<f32>(0.5), 64.0, 1u, 0.0, 0.0);
-    state_out[0] = state_in[0] + keep + vec4<f32>(f32(nav_in[0]));
+    state_out[0] = pack_state(unpack_state(state_in[0]) + keep + vec4<f32>(f32(nav_in[0])));
     return;
   }
 
@@ -240,9 +241,13 @@ fn cs_main(
   let cur_step  = nav_in[12];
   let tid       = (lid.z << 6u) | (lid.y << 3u) | lid.x;
 
-  let b_pk = nav_in[nav_act_off(mb, ping) + wid.x];
-  let bc   = unpack_bcoord(b_pk);
-  let pt_o = nav_pt_off(mb);
+  let b_idx    = indirect_brick_idx(wid, nwg);
+  let act_n    = nav_in[select(0u, 4u, ping != 0u)];
+  let in_range = b_idx < act_n;
+  let safe_i   = min(b_idx, max(1u, act_n) - 1u);
+  let b_pk     = select(0u, nav_in[nav_act_off(mb, ping) + safe_i], in_range);
+  let bc       = unpack_bcoord(b_pk);
+  let pt_o     = nav_pt_off(mb);
 
   if (tid < 27u) {
     let dz  = i32(tid / 9u) - 1;
@@ -252,7 +257,7 @@ fn cs_main(
     let nbx = i32(bc.x) + dx;
     let nby = i32(bc.y) + dy;
     let nbz = i32(bc.z) + dz;
-    if (wall_mode > 0.5 && (nbx < 0 || nbx >= pt_i || nby < 0 || nby >= pt_i || nbz < 0 || nbz >= pt_i)) {
+    if (!in_range || (wall_mode > 0.5 && (nbx < 0 || nbx >= pt_i || nby < 0 || nby >= pt_i || nbz < 0 || nbz >= pt_i))) {
       wg_slots[tid] = EMPTY_BRICK;
     } else {
       wg_slots[tid] = nav_in[pt_o + pt_flat(wrap_n(nbx, pt_i), wrap_n(nby, pt_i), wrap_n(nbz, pt_i), pt_dim)];
@@ -275,7 +280,7 @@ fn cs_main(
       let lx = u32((i32(sx) - 1 + 8) & 7);
       let ly = u32((i32(sy) - 1 + 8) & 7);
       let lz = u32((i32(sz) - 1 + 8) & 7);
-      sv = state_in[brick_vox_idx(ns, lx, ly, lz)];
+      sv = unpack_state(state_in[brick_vox_idx(ns, lx, ly, lz)]);
     }
     smem_s[idx] = sv;
   }
@@ -294,7 +299,7 @@ fn cs_main(
     let gid  = vec3<i32>(bc * 8u + vec3<u32>(lid.x, lid.y, lz));
 
     if (wall_mode > 0.5 && (gid.x <= 0 || gid.x >= gn_i - 1 || gid.y <= 0 || gid.y >= gn_i - 1 || gid.z <= 0 || gid.z >= gn_i - 1)) {
-      state_out[vid] = vec4<f32>(0.0);
+      state_out[vid] = vec2<u32>(0u);
       continue;
     }
 
@@ -314,7 +319,7 @@ fn cs_main(
     ctx.sz       = sz_c;
 
     let res = sanitize_state(step_cell(ctx));
-    state_out[vid] = res;
+    state_out[vid] = pack_state(res);
   }
 }
 ")

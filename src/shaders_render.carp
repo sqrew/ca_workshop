@@ -106,7 +106,7 @@ fn eval_box_wireframe(p_enter: vec3<f32>, p_exit: vec3<f32>, gn: f32) -> f32 {
 }
 
 fn atlas_occ(ab_center: vec3<i32>, off: vec3<i32>, iso: f32) -> f32 {
-  let v = textureLoad(atlas_tex, ab_center + off, 0).w;
+  let v = unpack_atlas_texel(textureLoad(atlas_tex, ab_center + off, 0)).w;
   return select(0.0, 1.0, v >= iso);
 }
 
@@ -287,8 +287,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   }
 
   let t_start = max(t_near, 0.0);
-  let ag      = select(select(32u, 16u, mb <= 4096u), 8u, mb <= 512u);
-  let ash     = select(select(5u, 4u, mb <= 4096u), 3u, mb <= 512u);
+  let ag      = atlas_ag(mb);
+  let ash     = atlas_ash(mb);
 
   // =========================================================================
   // MODE 0: CRISP SHADED VOXEL CUBES (Exact 2-Level Brick->Voxel DDA + AO)
@@ -335,7 +335,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             break;
           }
           let ab_vox = ab_ori + lv + vec3<i32>(1);
-          let vox    = textureLoad(atlas_tex, ab_vox, 0);
+          let vox    = unpack_atlas_texel(textureLoad(atlas_tex, ab_vox, 0));
           if (vox.w >= vox_iso) {
             let hit_p   = ro + rd * t_v;
             let vox_min = b_min + vec3<f32>(lv);
@@ -450,18 +450,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ab    = vec3<f32>(f32(sl & (ag - 1u)), f32((sl >> ash) & (ag - 1u)), f32(sl >> (ash * 2u)));
     let loc_p = (p - vec3<f32>(bc * 8)) + vec3<f32>(1.0);
     let a_uvw = (ab * 10.0 + loc_p) / a_dim;
-    let samp  = max(vec4<f32>(0.0), textureSampleLevel(atlas_tex, atlas_samp, a_uvw, 0.0));
+    let samp  = unpack_atlas_texel(max(vec4<f32>(0.0), textureSampleLevel(atlas_tex, atlas_samp, a_uvw, 0.0)));
 
     if (samp.w > 0.015) {
       let ls  = eval_light_rig(p, gn, u.u3.x, time_s, u.u7.xyz);
       let sh  = eval_mip_shadow(p, ls.dir, ls.max_dist, gn, inv_gn, wall_mode, u.u3.z);
       let gh  = 1.1 / a_dim;
-      let gx  = textureSampleLevel(atlas_tex, atlas_samp, a_uvw + vec3<f32>(gh.x, 0.0, 0.0), 0.0).w
-              - textureSampleLevel(atlas_tex, atlas_samp, a_uvw - vec3<f32>(gh.x, 0.0, 0.0), 0.0).w;
-      let gy  = textureSampleLevel(atlas_tex, atlas_samp, a_uvw + vec3<f32>(0.0, gh.y, 0.0), 0.0).w
-              - textureSampleLevel(atlas_tex, atlas_samp, a_uvw - vec3<f32>(0.0, gh.y, 0.0), 0.0).w;
-      let gz  = textureSampleLevel(atlas_tex, atlas_samp, a_uvw + vec3<f32>(0.0, 0.0, gh.z), 0.0).w
-              - textureSampleLevel(atlas_tex, atlas_samp, a_uvw - vec3<f32>(0.0, 0.0, gh.z), 0.0).w;
+      let gx  = (textureSampleLevel(atlas_tex, atlas_samp, a_uvw + vec3<f32>(gh.x, 0.0, 0.0), 0.0).w
+               - textureSampleLevel(atlas_tex, atlas_samp, a_uvw - vec3<f32>(gh.x, 0.0, 0.0), 0.0).w) * 4.0;
+      let gy  = (textureSampleLevel(atlas_tex, atlas_samp, a_uvw + vec3<f32>(0.0, gh.y, 0.0), 0.0).w
+               - textureSampleLevel(atlas_tex, atlas_samp, a_uvw - vec3<f32>(0.0, gh.y, 0.0), 0.0).w) * 4.0;
+      let gz  = (textureSampleLevel(atlas_tex, atlas_samp, a_uvw + vec3<f32>(0.0, 0.0, gh.z), 0.0).w
+               - textureSampleLevel(atlas_tex, atlas_samp, a_uvw - vec3<f32>(0.0, 0.0, gh.z), 0.0).w) * 4.0;
       let gl  = length(vec3<f32>(gx, gy, gz));
       var shade = u.u11.w + 0.65 * sh * u.u3.y * ls.att;
       var spec  = 0.0;

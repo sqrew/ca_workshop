@@ -62,6 +62,34 @@ fn brick_vox_idx(slot: u32, lx: u32, ly: u32, lz: u32) -> u32 {
   return (slot << 9u) | (lz << 6u) | (ly << 3u) | lx;
 }
 
+fn pack_state(v: vec4<f32>) -> vec2<u32> {
+  return vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+}
+
+fn unpack_state(p: vec2<u32>) -> vec4<f32> {
+  return vec4<f32>(unpack2x16float(p.x), unpack2x16float(p.y));
+}
+
+fn atlas_ag(mb: u32) -> u32 {
+  return select(select(select(64u, 32u, mb <= 32768u), 16u, mb <= 4096u), 8u, mb <= 512u);
+}
+
+fn atlas_ash(mb: u32) -> u32 {
+  return select(select(select(6u, 5u, mb <= 32768u), 4u, mb <= 4096u), 3u, mb <= 512u);
+}
+
+fn pack_atlas_texel(rgba: vec4<f32>) -> vec4<f32> {
+  return clamp(rgba * vec4<f32>(0.5, 0.5, 0.5, 0.25), vec4<f32>(0.0), vec4<f32>(1.0));
+}
+
+fn unpack_atlas_texel(raw: vec4<f32>) -> vec4<f32> {
+  return raw * vec4<f32>(2.0, 2.0, 2.0, 4.0);
+}
+
+fn indirect_brick_idx(wid: vec3<u32>, nwg: vec3<u32>) -> u32 {
+  return wid.y * nwg.x + wid.x;
+}
+
 fn smem10_idx(sx: u32, sy: u32, sz: u32) -> u32 {
   return (sz * 10u + sy) * 10u + sx;
 }
@@ -163,21 +191,21 @@ fn sample_world_lod(
   let slot   = textureLoad(page_t, bc, 0).x;
   var fine_v = vec4<f32>(0.0);
   if (slot < mb) {
-    let ag    = select(select(32u, 16u, mb <= 4096u), 8u, mb <= 512u);
-    let ash   = select(select(5u, 4u, mb <= 4096u), 3u, mb <= 512u);
+    let ag    = atlas_ag(mb);
+    let ash   = atlas_ash(mb);
     let az    = max(1u, mb >> (ash * 2u));
     let ab    = vec3<f32>(f32(slot & (ag - 1u)), f32((slot >> ash) & (ag - 1u)), f32(slot >> (ash * 2u)));
     let loc_p = (p_vox - vec3<f32>(bc) * 8.0) + vec3<f32>(1.0);
     let a_dim = vec3<f32>(f32(ag * 10u), f32(ag * 10u), f32(az * 10u));
     let a_uvw = (ab * 10.0 + loc_p) / a_dim;
     if (lod <= 0.25) {
-      fine_v = max(vec4<f32>(0.0), textureSampleLevel(atlas_t, atlas_s, a_uvw, 0.0));
+      fine_v = unpack_atlas_texel(max(vec4<f32>(0.0), textureSampleLevel(atlas_t, atlas_s, a_uvw, 0.0)));
     } else {
       let r_t = clamp(0.34 * (exp2(min(lod, 1.85)) - 1.0), 0.0, 0.46);
       let d   = vec3<f32>(r_t, r_t * 0.85, -r_t * 0.92) / a_dim;
       let t0  = textureSampleLevel(atlas_t, atlas_s, a_uvw + d, 0.0);
       let t1  = textureSampleLevel(atlas_t, atlas_s, a_uvw - d, 0.0);
-      fine_v  = max(vec4<f32>(0.0), (t0 + t1) * 0.5);
+      fine_v  = unpack_atlas_texel(max(vec4<f32>(0.0), (t0 + t1) * 0.5));
     }
   }
   if (lod <= 1.75) {
@@ -270,13 +298,14 @@ fn find_ray_target_coarse(vol_t: texture_3d<f32>, ro: vec3<f32>, focal: vec3<f32
       @header
       @"
 @group(0) @binding(0) var<uniform> u: SimParams;
-@group(0) @binding(1) var<storage, read_write> state_out: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> state_out: array<vec2<u32>>;
 @group(0) @binding(2) var<storage, read> nav_in: array<u32>;
 
 @compute @workgroup_size(8, 8, 4)
 fn cs_main(
   @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(workgroup_id)        wid: vec3<u32>
+  @builtin(workgroup_id)        wid: vec3<u32>,
+  @builtin(num_workgroups)      nwg: vec3<u32>
 ) {
   let gn        = u.u0.x;
   let gn_u      = u32(gn);
@@ -288,7 +317,10 @@ fn cs_main(
   let seed_rad  = max(1.5, u.u1.y);
   let seed_dens = clamp(u.u1.z, 0.02, 1.0);
 
-  let b_pk = nav_in[nav_act_off(mb, ping) + wid.x];
+  let b_idx = indirect_brick_idx(wid, nwg);
+  if (b_idx >= nav_in[select(0u, 4u, ping != 0u)]) { return; }
+
+  let b_pk = nav_in[nav_act_off(mb, ping) + b_idx];
   let bc   = unpack_bcoord(b_pk);
   let slot = nav_in[nav_pt_off(mb) + pt_flat(bc.x, bc.y, bc.z, pt_dim)];
   if (slot >= mb) { return; }
@@ -356,7 +388,7 @@ fn cs_main(
       }
     }
 
-    state_out[vid] = out_v;
+    state_out[vid] = pack_state(out_v);
   }
 }
 "]))
@@ -370,14 +402,15 @@ fn cs_main(
       @header
       @"
 @group(0) @binding(0) var<uniform> u: SimParams;
-@group(0) @binding(1) var<storage, read_write> state_rw: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> state_rw: array<vec2<u32>>;
 @group(0) @binding(2) var<storage, read> nav_in: array<u32>;
 @group(0) @binding(3) var vol_tex: texture_3d<f32>;
 
 @compute @workgroup_size(8, 8, 4)
 fn cs_main(
   @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(workgroup_id)        wid: vec3<u32>
+  @builtin(workgroup_id)        wid: vec3<u32>,
+  @builtin(num_workgroups)      nwg: vec3<u32>
 ) {
   let act = u.u7.w;
   if (act < 0.5) { return; }
@@ -391,7 +424,10 @@ fn cs_main(
   let wall_m = u.u1.w;
   let b_rad  = max(1.2, u.u9.w);
 
-  let b_pk = nav_in[nav_act_off(mb, ping) + wid.x];
+  let b_idx = indirect_brick_idx(wid, nwg);
+  if (b_idx >= nav_in[select(0u, 4u, ping != 0u)]) { return; }
+
+  let b_pk = nav_in[nav_act_off(mb, ping) + b_idx];
   let bc   = unpack_bcoord(b_pk);
   let slot = nav_in[nav_pt_off(mb) + pt_flat(bc.x, bc.y, bc.z, pt_dim)];
   if (slot >= mb) { return; }
@@ -417,19 +453,19 @@ fn cs_main(
 
     if (act < 1.5) {
       if (gx == hit_ix && gy == hit_iy && gz == hit_iz) {
-        state_rw[vid] = vec4<f32>(0.35, 0.96, 1.00, 1.0);
+        state_rw[vid] = pack_state(vec4<f32>(0.35, 0.96, 1.00, 1.0));
       }
     } else if (act < 2.5) {
       if (dist <= b_rad) {
         let h = pcg_hash(u32(gx * 73856093) ^ u32(gy * 19349663) ^ u32(gz * 83492791) ^ u32(u.u0.w * 97.0));
         if (rand01(h) < 0.65 || dist <= 1.5) {
           let col = spectral_tint(fract(u.u6.w * 0.15 + dist * 0.08));
-          state_rw[vid] = vec4<f32>(max(0.50, col.x), max(0.80, col.y), col.z, 1.0);
+          state_rw[vid] = pack_state(vec4<f32>(max(0.50, col.x), max(0.80, col.y), col.z, 1.0));
         }
       }
     } else {
       if (dist <= b_rad * 1.25) {
-        state_rw[vid] = vec4<f32>(0.0);
+        state_rw[vid] = vec2<u32>(0u);
       }
     }
   }

@@ -20,7 +20,7 @@
 @group(0) @binding(0) var<uniform> u: SimParams;
 @group(0) @binding(1) var<storage, read_write> nav_rw: array<u32>;
 @group(0) @binding(2) var page_tex_w: texture_storage_3d<r32uint, write>;
-@group(0) @binding(3) var atlas_w: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(3) var atlas_w: texture_storage_3d<rgba8unorm, write>;
 
 @compute @workgroup_size(64, 1, 1)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -60,8 +60,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (idx < (mb << 4u)) {
     let slot   = idx >> 4u;
     let sub    = idx & 15u;
-    let ag     = select(select(32u, 16u, mb <= 4096u), 8u, mb <= 512u);
-    let ash    = select(select(5u, 4u, mb <= 4096u), 3u, mb <= 512u);
+    let ag     = atlas_ag(mb);
+    let ash    = atlas_ash(mb);
     let ab_ori = vec3<i32>(
       i32(slot & (ag - 1u)) * 10,
       i32((slot >> ash) & (ag - 1u)) * 10,
@@ -223,11 +223,11 @@ struct PackUni {
 
 @group(0) @binding(0) var<uniform> u: SimParams;
 @group(0) @binding(1) var<uniform> pu: PackUni;
-@group(0) @binding(2) var<storage, read> state_in: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> state_in: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read_write> mip_buf: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read_write> stats: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> nav_rw: array<u32>;
-@group(0) @binding(6) var atlas_w: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(6) var atlas_w: texture_storage_3d<rgba8unorm, write>;
 
 var<workgroup> wg_slots: array<u32, 27>;
 var<workgroup> smem_rgba: array<vec2<u32>, 512>;
@@ -242,14 +242,15 @@ fn load_atlas_rgba(slot: u32, lx: u32, ly: u32, lz: u32, gvox: vec3<f32>, inv_gn
   if (slot >= mb) {
     return vec4<f32>(0.0);
   }
-  let st = state_in[brick_vox_idx(slot, lx, ly, lz)];
+  let st = unpack_state(state_in[brick_vox_idx(slot, lx, ly, lz)]);
   return eval_palette_rgba(st, gvox * inv_gn, pal_mode);
 }
 
 @compute @workgroup_size(8, 8, 4)
 fn cs_main(
   @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(workgroup_id)        wid: vec3<u32>
+  @builtin(workgroup_id)        wid: vec3<u32>,
+  @builtin(num_workgroups)      nwg: vec3<u32>
 ) {
   let grid_n    = u.u0.x;
   let inv_gn    = 1.0 / grid_n;
@@ -261,10 +262,14 @@ fn cs_main(
   let wall_mode = u.u1.w;
   let pal_mode  = u.u11.x;
 
-  let tid  = (lid.z << 6u) | (lid.y << 3u) | lid.x;
-  let b_pk = nav_rw[nav_act_off(mb, pu.src_ping) + wid.x];
-  let bc   = unpack_bcoord(b_pk);
-  let pt_o = nav_pt_off(mb);
+  let tid      = (lid.z << 6u) | (lid.y << 3u) | lid.x;
+  let b_idx    = indirect_brick_idx(wid, nwg);
+  let act_n    = nav_rw[select(0u, 4u, pu.src_ping != 0u)];
+  let in_range = b_idx < act_n;
+  let safe_i   = min(b_idx, max(1u, act_n) - 1u);
+  let b_pk     = select(0u, nav_rw[nav_act_off(mb, pu.src_ping) + safe_i], in_range);
+  let bc       = unpack_bcoord(b_pk);
+  let pt_o     = nav_pt_off(mb);
 
   if (tid < 27u) {
     let dz  = i32(tid / 9u) - 1;
@@ -274,7 +279,7 @@ fn cs_main(
     let nbx = i32(bc.x) + dx;
     let nby = i32(bc.y) + dy;
     let nbz = i32(bc.z) + dz;
-    if (wall_mode > 0.5 && (nbx < 0 || nbx >= pt_i || nby < 0 || nby >= pt_i || nbz < 0 || nbz >= pt_i)) {
+    if (!in_range || (wall_mode > 0.5 && (nbx < 0 || nbx >= pt_i || nby < 0 || nby >= pt_i || nbz < 0 || nbz >= pt_i))) {
       wg_slots[tid] = EMPTY_BRICK;
     } else {
       wg_slots[tid] = nav_rw[pt_o + pt_flat(wrap_n(nbx, pt_i), wrap_n(nby, pt_i), wrap_n(nbz, pt_i), pt_dim)];
@@ -282,7 +287,7 @@ fn cs_main(
   }
   if (tid == 0u) {
     atomicStore(&wg_flags, 0u);
-    if (wid.x == 0u) {
+    if (b_idx == 0u) {
       atomicStore(&stats[8],  nav_rw[10]); // active_bricks
       atomicStore(&stats[9],  mb);         // max_bricks
       atomicStore(&stats[10], nav_rw[3]);  // pool_full
@@ -294,15 +299,15 @@ fn cs_main(
   let my_slot = wg_slots[13];
   let valid_b = my_slot < mb;
 
-  let ag     = select(select(32u, 16u, mb <= 4096u), 8u, mb <= 512u);
-  let ash    = select(select(5u, 4u, mb <= 4096u), 3u, mb <= 512u);
+  let ag     = atlas_ag(mb);
+  let ash    = atlas_ash(mb);
   let ab_ori = vec3<i32>(
     i32(my_slot & (ag - 1u)) * 10,
     i32((my_slot >> ash) & (ag - 1u)) * 10,
     i32(my_slot >> (ash * 2u)) * 10
   );
 
-  // Cooperatively write all 1,000 (10x10x10) guttered RGBA16Float texels into atlas_tex
+  // Cooperatively write all 1,000 (10x10x10) guttered RGBA8Unorm texels into atlas_tex
   let base_gvox = vec3<f32>(bc * 8u);
   for (var idx = tid; idx < 1000u; idx = idx + 256u) {
     let sx  = idx % 10u;
@@ -324,7 +329,7 @@ fn cs_main(
       let gvox  = base_gvox + vec3<f32>(f32(i32(sx) - 1) + 0.5, f32(i32(sy) - 1) + 0.5, f32(i32(sz) - 1) + 0.5);
       let rgba  = load_atlas_rgba(nslot, lx, ly, lz, gvox, inv_gn, mb, pal_mode);
       pk_v      = vec2<u32>(pack2x16float(rgba.xy), pack2x16float(rgba.zw));
-      textureStore(atlas_w, ab_ori + vec3<i32>(i32(sx), i32(sy), i32(sz)), rgba);
+      textureStore(atlas_w, ab_ori + vec3<i32>(i32(sx), i32(sy), i32(sz)), pack_atlas_texel(rgba));
     }
     if (ox == 0 && oy == 0 && oz == 0) {
       smem_rgba[(lz << 6u) | (ly << 3u) | lx] = pk_v;
@@ -343,7 +348,7 @@ fn cs_main(
     for (var z_half = 0u; z_half < 2u; z_half = z_half + 1u) {
       let lz  = lid.z + z_half * 4u;
       let vid = brick_vox_idx(my_slot, lid.x, lid.y, lz);
-      let st  = state_in[vid];
+      let st  = unpack_state(state_in[vid]);
       let mag = max(max(abs(st.x), abs(st.y)), max(abs(st.z), st.w));
       if (mag > 1e-4) {
         my_flg = my_flg | 1u;
@@ -509,17 +514,18 @@ struct GcUni {
 @group(0) @binding(0) var<uniform> u: SimParams;
 @group(0) @binding(1) var<uniform> gu: GcUni;
 @group(0) @binding(2) var<storage, read_write> nav_rw: array<atomic<u32>>;
-@group(0) @binding(3) var<storage, read_write> state_a: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read_write> state_b: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> state_a: array<vec2<u32>>;
+@group(0) @binding(4) var<storage, read_write> state_b: array<vec2<u32>>;
 @group(0) @binding(5) var page_tex_w: texture_storage_3d<r32uint, write>;
-@group(0) @binding(6) var atlas_w: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(6) var atlas_w: texture_storage_3d<rgba8unorm, write>;
 
 var<workgroup> wg_keep: atomic<u32>;
 
 @compute @workgroup_size(64, 1, 1)
 fn cs_main(
   @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(workgroup_id)        wid: vec3<u32>
+  @builtin(workgroup_id)        wid: vec3<u32>,
+  @builtin(num_workgroups)      nwg: vec3<u32>
 ) {
   let gn_u      = u32(u.u0.x);
   let pt_dim    = gn_u >> 3u;
@@ -533,13 +539,17 @@ fn cs_main(
   }
   workgroupBarrier();
 
-  let b_pk    = atomicLoad(&nav_rw[nav_act_off(mb, gu.src_ping) + wid.x]);
-  let bc      = unpack_bcoord(b_pk);
-  let pt_o    = nav_pt_off(mb);
-  let flg_o   = nav_flags_off(mb);
-  let my_pt   = pt_o + pt_flat(bc.x, bc.y, bc.z, pt_dim);
-  let my_slot = atomicLoad(&nav_rw[my_pt]);
-  let valid_b = my_slot < mb;
+  let b_idx    = indirect_brick_idx(wid, nwg);
+  let act_n    = atomicLoad(&nav_rw[select(0u, 4u, gu.src_ping != 0u)]);
+  let in_range = b_idx < act_n;
+  let safe_i   = min(b_idx, max(1u, act_n) - 1u);
+  let b_pk     = select(0u, atomicLoad(&nav_rw[nav_act_off(mb, gu.src_ping) + safe_i]), in_range);
+  let bc       = unpack_bcoord(b_pk);
+  let pt_o     = nav_pt_off(mb);
+  let flg_o    = nav_flags_off(mb);
+  let my_pt    = pt_o + pt_flat(bc.x, bc.y, bc.z, pt_dim);
+  let my_slot  = select(EMPTY_BRICK, atomicLoad(&nav_rw[my_pt]), in_range);
+  let valid_b  = my_slot < mb;
 
   if (valid_b && tid < 27u) {
     let dz  = i32(tid / 9u) - 1;
@@ -575,11 +585,11 @@ fn cs_main(
       let base_v = my_slot << 9u;
       for (var k = 0u; k < 8u; k = k + 1u) {
         let vi = base_v + tid * 8u + k;
-        state_a[vi] = vec4<f32>(0.0);
-        state_b[vi] = vec4<f32>(0.0);
+        state_a[vi] = vec2<u32>(0u);
+        state_b[vi] = vec2<u32>(0u);
       }
-      let ag     = select(select(32u, 16u, mb <= 4096u), 8u, mb <= 512u);
-      let ash    = select(select(5u, 4u, mb <= 4096u), 3u, mb <= 512u);
+      let ag     = atlas_ag(mb);
+      let ash    = atlas_ash(mb);
       let ab_ori = vec3<i32>(
         i32(my_slot & (ag - 1u)) * 10,
         i32((my_slot >> ash) & (ag - 1u)) * 10,
@@ -626,7 +636,8 @@ struct DilUni {
 @compute @workgroup_size(32, 1, 1)
 fn cs_main(
   @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(workgroup_id)        wid: vec3<u32>
+  @builtin(workgroup_id)        wid: vec3<u32>,
+  @builtin(num_workgroups)      nwg: vec3<u32>
 ) {
   let gn_u      = u32(u.u0.x);
   let pt_dim    = gn_u >> 3u;
@@ -637,7 +648,10 @@ fn cs_main(
 
   if (tid >= 27u || tid == 13u) { return; }
 
-  let b_pk    = atomicLoad(&nav_rw[nav_act_off(mb, du.src_ping) + wid.x]);
+  let b_idx = indirect_brick_idx(wid, nwg);
+  if (b_idx >= atomicLoad(&nav_rw[select(0u, 4u, du.src_ping != 0u)])) { return; }
+
+  let b_pk    = atomicLoad(&nav_rw[nav_act_off(mb, du.src_ping) + b_idx]);
   let bc      = unpack_bcoord(b_pk);
   let pt_o    = nav_pt_off(mb);
   let my_slot = atomicLoad(&nav_rw[pt_o + pt_flat(bc.x, bc.y, bc.z, pt_dim)]);
@@ -706,17 +720,18 @@ struct BmUni {
 @group(0) @binding(0) var<uniform> u: SimParams;
 @group(0) @binding(1) var<uniform> bu: BmUni;
 @group(0) @binding(2) var<storage, read_write> nav_rw: array<atomic<u32>>;
-@group(0) @binding(3) var<storage, read_write> state_cur: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> state_cur: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read_write> bm_meta: array<atomic<u32>>;
 @group(0) @binding(5) var page_tex_w: texture_storage_3d<r32uint, write>;
-@group(0) @binding(6) var<storage, read_write> bm_pool: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> bm_pool: array<vec2<u32>>;
 
 var<workgroup> wg_idx: u32;
 
 @compute @workgroup_size(64, 1, 1)
 fn cs_main(
   @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(workgroup_id)        wid: vec3<u32>
+  @builtin(workgroup_id)        wid: vec3<u32>,
+  @builtin(num_workgroups)      nwg: vec3<u32>
 ) {
   let gn_u   = u32(u.u0.x);
   let pt_dim = gn_u >> 3u;
@@ -725,11 +740,15 @@ fn cs_main(
 
   if (bu.mode == 0u) {
     // Save active bricks into compact bm_pool
-    let b_pk    = atomicLoad(&nav_rw[nav_act_off(mb, bu.ping) + wid.x]);
-    let bc      = unpack_bcoord(b_pk);
-    let my_slot = atomicLoad(&nav_rw[nav_pt_off(mb) + pt_flat(bc.x, bc.y, bc.z, pt_dim)]);
+    let b_idx    = indirect_brick_idx(wid, nwg);
+    let act_n    = atomicLoad(&nav_rw[select(0u, 4u, bu.ping != 0u)]);
+    let in_range = b_idx < act_n;
+    let safe_i   = min(b_idx, max(1u, act_n) - 1u);
+    let b_pk     = select(0u, atomicLoad(&nav_rw[nav_act_off(mb, bu.ping) + safe_i]), in_range);
+    let bc       = unpack_bcoord(b_pk);
+    let my_slot  = select(EMPTY_BRICK, atomicLoad(&nav_rw[nav_pt_off(mb) + pt_flat(bc.x, bc.y, bc.z, pt_dim)]), in_range);
     if (tid == 0u) {
-      if (wid.x == 0u) {
+      if (b_idx == 0u) {
         atomicStore(&bm_meta[1], atomicLoad(&nav_rw[12])); // save exact GPU step!
       }
       if (my_slot < mb) {
