@@ -1,0 +1,9 @@
+;; =============================================================================
+;; ca_workshop / src/shaders.carp
+;; Master shader loader
+;; =============================================================================
+
+(load "shaders_common.carp")
+(load "shaders_bricks.carp")
+(load "shaders_ca.carp")
+(load "shaders_render.carp")

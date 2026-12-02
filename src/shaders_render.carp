@@ -1,0 +1,488 @@
+;; =============================================================================
+;; ca_workshop / src/shaders_render.carp
+;; Dual-Mode Sparse-Brick 3D Renderer (64^3 .. 1024^3):
+;;   Mode 0: Crisp Shaded Voxel Cubes
+;;           - Exact 2-Level Amanatides-Woo DDA (R32Uint 8^3 Page-Table Skip ->
+;;             1x1x1 Fine Voxel DDA inside 10^3-Guttered 320^3 RGBA16Float Atlas)
+;;           - 4-Corner Interpolated Mojang/0fps Voxel Ambient Occlusion directly
+;;             from the 10^3 guttered brick apron (zero extra page-table reads!)
+;;           - Anodized Voxel Edge Bevel + Soft Mip-Cone Sunlight Shadows + Glow
+;;   Mode 1: Confocal Volumetric Glow
+;;           - Hardware-trilinear Beer-Lambert integration + Tyndall scattering
+;;   Plus analytic MRI Cutaway Half-Space Clipping with polished cut-plane normals!
+;; =============================================================================
+
+(defmodule ShadersRender
+
+  (defn raymarch-wgsl []
+    (String.concat &[
+      @ShadersCommon.header
+      @"
+@group(0) @binding(0) var<uniform> u: SimParams;
+@group(0) @binding(1) var vol_tex: texture_3d<f32>;
+@group(0) @binding(2) var vol_samp: sampler;
+@group(0) @binding(3) var atlas_tex: texture_3d<f32>;
+@group(0) @binding(4) var atlas_samp: sampler;
+@group(0) @binding(5) var page_tex: texture_3d<u32>;
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+  var p = array<vec2<f32>, 3>(
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>( 3.0, -1.0),
+    vec2<f32>(-1.0,  3.0)
+  );
+  var out: VsOut;
+  out.pos = vec4<f32>(p[vid], 0.0, 1.0);
+  out.uv  = p[vid];
+  return out;
+}
+
+fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
+  let a = 2.51;
+  let b = 0.03;
+  let c = 2.43;
+  let d = 0.59;
+  let e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn gamma_encode(lin: vec3<f32>) -> vec3<f32> {
+  let tc = aces_tonemap(max(lin, vec3<f32>(0.0)));
+  return select(vec3<f32>(0.0), pow(max(tc, vec3<f32>(1e-6)), vec3<f32>(1.0 / 2.2)), tc > vec3<f32>(1e-6));
+}
+
+fn eval_star_layer(rd: vec3<f32>, freq: f32, density_thr: f32) -> vec3<f32> {
+  let p    = rd * freq;
+  let cell = floor(p);
+  let h    = (u32(i32(cell.x) + 4096) * 73856093u) ^
+             (u32(i32(cell.y) + 4096) * 19349663u) ^
+             (u32(i32(cell.z) + 4096) * 83492791u);
+  if (rand01(h) < density_thr) { return vec3<f32>(0.0); }
+  let jit   = vec3<f32>(0.28) + vec3<f32>(0.44) * vec3<f32>(rand01(h + 11u), rand01(h + 23u), rand01(h + 37u));
+  let s_dir = normalize(cell + jit);
+  let d_ang = length(rd - s_dir) * freq;
+  let core  = exp(-d_ang * d_ang * 44.0) * smoothstep(0.27, 0.06, d_ang);
+  let scol  = mix(vec3<f32>(1.30, 0.92, 0.68), vec3<f32>(0.70, 0.95, 1.45), rand01(h + 53u));
+  return scol * (core * (0.35 + 1.10 * rand01(h + 71u)));
+}
+
+fn eval_backdrop(rd: vec3<f32>, sun_dir: vec3<f32>, bg_mode: f32) -> vec3<f32> {
+  if (bg_mode >= 2.5) {
+    return vec3<f32>(0.0); // OLED #000
+  }
+  let sky_up    = clamp(rd.y * 0.5 + 0.5, 0.001, 1.0);
+  let sun_glint = pow(max(0.0001, dot(rd, sun_dir)), 28.0);
+  if (bg_mode < 0.5) {
+    // Dark Lab Slate-Cyan
+    let base = mix(vec3<f32>(0.007, 0.011, 0.022), vec3<f32>(0.018, 0.040, 0.078), pow(sky_up, 1.7));
+    return base + vec3<f32>(0.04, 0.10, 0.16) * sun_glint;
+  }
+  if (bg_mode < 1.5) {
+    // Deep Space Starfield
+    let gd    = (rd.y * 0.80 - rd.x * 0.45 + rd.z * 0.35) * 3.2;
+    let gal   = exp(-gd * gd);
+    let stars = eval_star_layer(rd, 72.0, 0.964) + eval_star_layer(rd, 136.0, 0.970) * 0.55;
+    return vec3<f32>(0.002, 0.003, 0.008) + vec3<f32>(0.020, 0.011, 0.038) * gal + stars;
+  }
+  // Studio Neutral Graphite
+  return mix(vec3<f32>(0.018, 0.020, 0.026), vec3<f32>(0.048, 0.054, 0.068), pow(sky_up, 1.4));
+}
+
+// Subtle bounding-box edge wireframe so empty tank orientation is always legible
+fn eval_box_wireframe(p_enter: vec3<f32>, p_exit: vec3<f32>, gn: f32) -> f32 {
+  let e0 = abs(p_enter / gn - vec3<f32>(0.5)) * 2.0;
+  let m0 = max(min(e0.x, e0.y), min(max(e0.x, e0.y), e0.z));
+  let e1 = abs(p_exit / gn - vec3<f32>(0.5)) * 2.0;
+  let m1 = max(min(e1.x, e1.y), min(max(e1.x, e1.y), e1.z));
+  let w  = 3.0 / gn;
+  return 0.55 * smoothstep(1.0 - w * 1.8, 1.0 - w * 0.25, m0)
+       + 0.25 * smoothstep(1.0 - w * 1.8, 1.0 - w * 0.25, m1);
+}
+
+fn atlas_occ(ab_center: vec3<i32>, off: vec3<i32>, iso: f32) -> f32 {
+  let v = textureLoad(atlas_tex, ab_center + off, 0).w;
+  return select(0.0, 1.0, v >= iso);
+}
+
+fn corner_ao(s1: f32, s2: f32, c: f32) -> f32 {
+  if (s1 > 0.5 && s2 > 0.5) {
+    return 0.0;
+  }
+  return (3.0 - (s1 + s2 + c)) * (1.0 / 3.0);
+}
+
+// Exact 4-Corner Mojang/0fps Voxel Ambient Occlusion + Cube Bevel from 10^3 Guttered Atlas!
+fn eval_voxel_ao_and_bevel(
+  ab_vox:   vec3<i32>,
+  hit_p:    vec3<f32>,
+  vox_min:  vec3<f32>,
+  hit_n:    vec3<f32>,
+  iso:      f32,
+  ao_str:   f32,
+  edge_str: f32
+) -> vec2<f32> {
+  let an = abs(hit_n);
+  var n_i  = vec3<i32>(0);
+  var t1_i = vec3<i32>(0);
+  var t2_i = vec3<i32>(0);
+  var fu   = 0.5;
+  var fv   = 0.5;
+  let loc  = clamp(hit_p - vox_min, vec3<f32>(0.0), vec3<f32>(1.0));
+
+  if (an.x >= an.y && an.x >= an.z) {
+    n_i  = vec3<i32>(select(-1, 1, hit_n.x >= 0.0), 0, 0);
+    t1_i = vec3<i32>(0, 1, 0);
+    t2_i = vec3<i32>(0, 0, 1);
+    fu   = loc.y;
+    fv   = loc.z;
+  } else if (an.y >= an.z) {
+    n_i  = vec3<i32>(0, select(-1, 1, hit_n.y >= 0.0), 0);
+    t1_i = vec3<i32>(1, 0, 0);
+    t2_i = vec3<i32>(0, 0, 1);
+    fu   = loc.x;
+    fv   = loc.z;
+  } else {
+    n_i  = vec3<i32>(0, 0, select(-1, 1, hit_n.z >= 0.0));
+    t1_i = vec3<i32>(1, 0, 0);
+    t2_i = vec3<i32>(0, 1, 0);
+    fu   = loc.x;
+    fv   = loc.y;
+  }
+
+  let s_m0 = atlas_occ(ab_vox, n_i - t1_i,        iso);
+  let s_p0 = atlas_occ(ab_vox, n_i + t1_i,        iso);
+  let s_0m = atlas_occ(ab_vox, n_i - t2_i,        iso);
+  let s_0p = atlas_occ(ab_vox, n_i + t2_i,        iso);
+  let c_mm = atlas_occ(ab_vox, n_i - t1_i - t2_i, iso);
+  let c_pm = atlas_occ(ab_vox, n_i + t1_i - t2_i, iso);
+  let c_mp = atlas_occ(ab_vox, n_i - t1_i + t2_i, iso);
+  let c_pp = atlas_occ(ab_vox, n_i + t1_i + t2_i, iso);
+
+  let a00  = corner_ao(s_m0, s_0m, c_mm);
+  let a10  = corner_ao(s_p0, s_0m, c_pm);
+  let a01  = corner_ao(s_m0, s_0p, c_mp);
+  let a11  = corner_ao(s_p0, s_0p, c_pp);
+  let ao_raw = mix(mix(a00, a10, fu), mix(a01, a11, fu), fv);
+  let ao   = clamp(mix(1.0, 0.16 + 0.84 * ao_raw, ao_str), 0.10, 1.0);
+
+  let d_edge = min(min(fu, 1.0 - fu), min(fv, 1.0 - fv));
+  let bevel  = (1.0 - smoothstep(0.02, 0.11, d_edge)) * edge_str;
+  return vec2<f32>(ao, bevel);
+}
+
+// Soft 3-Tap Mip-Cone Shadow Ray through Coarse Pyramid
+fn eval_mip_shadow(p: vec3<f32>, ldir: vec3<f32>, max_d: f32, gn: f32, inv_gn: f32, wm: f32, sh_k: f32) -> f32 {
+  if (sh_k <= 0.01) { return 1.0; }
+  let sc = clamp(gn * (1.0 / 128.0), 0.65, 4.0);
+  var tau = 0.0;
+  let d1  = 2.6 * sc;
+  let d2  = 6.8 * sc;
+  let d3  = 15.0 * sc;
+  if (d1 < max_d) {
+    let q1 = p + ldir * d1;
+    if (all(q1 >= vec3<f32>(0.0)) && all(q1 <= vec3<f32>(gn))) {
+      tau = tau + textureSampleLevel(vol_tex, vol_samp, samp_uvw(q1 * inv_gn, inv_gn, wm), 1.0).w * 1.15;
+    }
+  }
+  if (d2 < max_d) {
+    let q2 = p + ldir * d2;
+    if (all(q2 >= vec3<f32>(0.0)) && all(q2 <= vec3<f32>(gn))) {
+      tau = tau + textureSampleLevel(vol_tex, vol_samp, samp_uvw(q2 * inv_gn, inv_gn, wm), 2.0).w * 1.35;
+    }
+  }
+  if (d3 < max_d) {
+    let q3 = p + ldir * d3;
+    if (all(q3 >= vec3<f32>(0.0)) && all(q3 <= vec3<f32>(gn))) {
+      tau = tau + textureSampleLevel(vol_tex, vol_samp, samp_uvw(q3 * inv_gn, inv_gn, wm), 3.0).w * 1.50;
+    }
+  }
+  return exp(-tau * sh_k);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  let gn        = u.u0.x;
+  let inv_gn    = 1.0 / gn;
+  let gn_u      = u32(gn);
+  let pt_dim    = gn_u >> 3u;
+  let pt_i      = i32(pt_dim);
+  let mb        = u32(u.u10.x);
+  let wall_mode = u.u1.w;
+
+  let ro      = u.u4.xyz;
+  let aspect  = u.u4.w;
+  let fwd     = normalize(u.u5.xyz);
+  let tan_fov = u.u5.w;
+  let rgt     = normalize(u.u6.xyz);
+  let time_s  = u.u6.w;
+  let cam_up  = cross(rgt, fwd);
+
+  let rd = normalize(fwd + rgt * (in.uv.x * aspect * tan_fov) + cam_up * (in.uv.y * tan_fov));
+  let ls_sky = eval_light_rig(vec3<f32>(0.5 * gn), gn, u.u3.x, time_s, u.u7.xyz);
+  var bg = eval_backdrop(rd, ls_sky.dir, u.u9.z);
+
+  let safe_rd = select(rd, vec3<f32>(1e-6), abs(rd) < vec3<f32>(1e-6));
+  let inv_rd  = vec3<f32>(1.0) / safe_rd;
+  let tb0     = (vec3<f32>(0.0) - ro) * inv_rd;
+  let tb1     = (vec3<f32>(gn)  - ro) * inv_rd;
+  let tsm     = min(tb0, tb1);
+  let tbg     = max(tb0, tb1);
+  var t_near  = max(max(tsm.x, tsm.y), tsm.z);
+  var t_far   = min(min(tbg.x, tbg.y), tbg.z);
+
+  if (t_near >= t_far || t_far <= 0.0) {
+    return vec4<f32>(gamma_encode(bg), 1.0);
+  }
+
+  let raw_enter = ro + rd * max(0.0, t_near);
+  let raw_exit  = ro + rd * t_far;
+  let wire      = eval_box_wireframe(raw_enter, raw_exit, gn);
+  bg = bg + vec3<f32>(0.05, 0.11, 0.18) * wire;
+
+  // Entry normal of outer [0, gn]^3 box
+  var entry_n = vec3<f32>(0.0, 1.0, 0.0);
+  if (tsm.x >= tsm.y && tsm.x >= tsm.z) {
+    entry_n = vec3<f32>(select(1.0, -1.0, rd.x >= 0.0), 0.0, 0.0);
+  } else if (tsm.y >= tsm.z) {
+    entry_n = vec3<f32>(0.0, select(1.0, -1.0, rd.y >= 0.0), 0.0);
+  } else {
+    entry_n = vec3<f32>(0.0, 0.0, select(1.0, -1.0, rd.z >= 0.0));
+  }
+
+  // Analytic MRI Slice Half-Space Clipping (dot(p - cut_pt, cut_n) >= 0 kept!)
+  let mri_s = u.u9.x;
+  let mri_p = u.u9.y;
+  if (mri_s > 0.002) {
+    var cut_n = -fwd;
+    if (mri_p >= 0.5 && mri_p < 1.5)      { cut_n = vec3<f32>(0.0, -1.0, 0.0); }
+    else if (mri_p >= 1.5 && mri_p < 2.5) { cut_n = vec3<f32>(-1.0, 0.0, 0.0); }
+    else if (mri_p >= 2.5)                { cut_n = vec3<f32>(0.0, 0.0, -1.0); }
+
+    let half_span = 0.5 * gn * (abs(cut_n.x) + abs(cut_n.y) + abs(cut_n.z));
+    let cut_pt    = vec3<f32>(0.5 * gn) + cut_n * ((mri_s * 2.0 - 1.0) * half_span);
+    let denom     = dot(rd, cut_n);
+    let num       = dot(cut_pt - ro, cut_n);
+    if (abs(denom) < 1e-6) {
+      if (num > 0.0) { return vec4<f32>(gamma_encode(bg), 1.0); }
+    } else {
+      let t_cut = num / denom;
+      if (denom > 0.0) {
+        if (t_cut > t_near) {
+          t_near  = t_cut;
+          entry_n = -cut_n;
+        }
+      } else {
+        t_far = min(t_far, t_cut);
+      }
+    }
+    if (t_near >= t_far || t_far <= 0.0) {
+      return vec4<f32>(gamma_encode(bg), 1.0);
+    }
+  }
+
+  let t_start = max(t_near, 0.0);
+  let ag      = select(select(32u, 16u, mb <= 4096u), 8u, mb <= 512u);
+  let ash     = select(select(5u, 4u, mb <= 4096u), 3u, mb <= 512u);
+
+  // =========================================================================
+  // MODE 0: CRISP SHADED VOXEL CUBES (Exact 2-Level Brick->Voxel DDA + AO)
+  // =========================================================================
+  if (u.u2.x < 0.5) {
+    let vox_iso  = u.u2.y;
+    let edge_str = u.u2.z;
+    let ao_str   = u.u2.w;
+    let step_i   = vec3<i32>(select(-1, 1, rd.x >= 0.0), select(-1, 1, rd.y >= 0.0), select(-1, 1, rd.z >= 0.0));
+    let step_f   = vec3<f32>(step_i);
+    let t_del_v  = abs(inv_rd);
+    let t_del_b  = t_del_v * 8.0;
+
+    let p0      = clamp(ro + rd * (t_start + 1e-3), vec3<f32>(0.001), vec3<f32>(gn - 0.001));
+    var bc      = clamp(vec3<i32>(floor(p0 * 0.125)), vec3<i32>(0), vec3<i32>(pt_i - 1));
+    let next_b  = vec3<f32>(bc + select(vec3<i32>(0), vec3<i32>(1), rd >= vec3<f32>(0.0))) * 8.0;
+    var t_max_b = max(vec3<f32>(t_start), t_start + (next_b - p0) * inv_rd);
+    var t_cur   = t_start;
+    var cur_n   = select(-rd, entry_n, t_near > 0.0);
+
+    for (var b_it = 0u; b_it < 256u; b_it = b_it + 1u) {
+      if (t_cur >= t_far || bc.x < 0 || bc.x >= pt_i || bc.y < 0 || bc.y >= pt_i || bc.z < 0 || bc.z >= pt_i) {
+        break;
+      }
+      let t_exit_b = min(t_far, min(min(t_max_b.x, t_max_b.y), t_max_b.z));
+      let slot     = textureLoad(page_tex, bc, 0).x;
+
+      if (slot < mb && t_cur < t_exit_b) {
+        let ab_ori = vec3<i32>(
+          i32(slot & (ag - 1u)) * 10,
+          i32((slot >> ash) & (ag - 1u)) * 10,
+          i32(slot >> (ash * 2u)) * 10
+        );
+        let b_min   = vec3<f32>(bc * 8);
+        let p_in    = clamp(ro + rd * (t_cur + 1e-3) - b_min, vec3<f32>(0.0005), vec3<f32>(7.9995));
+        var lv      = clamp(vec3<i32>(floor(p_in)), vec3<i32>(0), vec3<i32>(7));
+        let next_v  = vec3<f32>(lv + select(vec3<i32>(0), vec3<i32>(1), rd >= vec3<f32>(0.0)));
+        var t_max_v = max(vec3<f32>(t_cur), t_cur + (b_min + next_v - (ro + rd * t_cur)) * inv_rd);
+        var t_v     = t_cur;
+        var v_n     = cur_n;
+
+        for (var v_it = 0u; v_it < 26u; v_it = v_it + 1u) {
+          if (t_v >= t_exit_b || lv.x < 0 || lv.x > 7 || lv.y < 0 || lv.y > 7 || lv.z < 0 || lv.z > 7) {
+            break;
+          }
+          let ab_vox = ab_ori + lv + vec3<i32>(1);
+          let vox    = textureLoad(atlas_tex, ab_vox, 0);
+          if (vox.w >= vox_iso) {
+            let hit_p   = ro + rd * t_v;
+            let vox_min = b_min + vec3<f32>(lv);
+            let aob     = eval_voxel_ao_and_bevel(ab_vox, hit_p, vox_min, v_n, vox_iso, ao_str, edge_str);
+            let ao      = aob.x;
+            let bevel   = aob.y;
+
+            let ls      = eval_light_rig(hit_p, gn, u.u3.x, time_s, u.u7.xyz);
+            let sh      = eval_mip_shadow(hit_p + v_n * 0.65, ls.dir, ls.max_dist, gn, inv_gn, wall_mode, u.u3.z);
+            let ndl     = max(0.0, dot(v_n, ls.dir));
+            let sky_hemi = 0.55 + 0.45 * v_n.y;
+            let amb     = u.u11.w * (0.65 + 0.55 * sky_hemi) * ao;
+            let diff    = ndl * sh * u.u3.y * ls.att * (0.35 + 0.65 * ao);
+
+            let h_vec   = normalize(ls.dir - rd);
+            let spec    = pow(max(0.0, dot(v_n, h_vec)), 28.0) * sh * u.u3.y * 0.36 * ao;
+            let rim     = pow(clamp(1.0 - abs(dot(v_n, rd)), 0.0, 1.0), 3.0) * 0.16 * ao;
+
+            let hot     = clamp((vox.w - 0.85) * 0.65, 0.0, 1.25) * u.u3.w;
+            let base_c  = max(vec3<f32>(0.02), vox.xyz);
+            var col     = base_c * (amb + ls.col * diff)
+                        + ls.col * spec
+                        + base_c * (u.u3.w * 0.28 + hot)
+                        + vec3<f32>(0.45, 0.82, 1.0) * rim;
+            // Crisp dark-edge / bright-chamfer bevel accent on voxel edges
+            col = mix(col, col * 0.36 + base_c * 0.18, clamp(bevel, 0.0, 0.85));
+
+            // Subtle depth aerial perspective across large 512^3+ cathedrals
+            let fog = clamp((t_v - t_start) / (gn * 2.1), 0.0, 0.42);
+            col = mix(col, bg, fog * 0.55);
+            return vec4<f32>(gamma_encode(col), 1.0);
+          }
+
+          if (t_max_v.x <= t_max_v.y && t_max_v.x <= t_max_v.z) {
+            t_v       = t_max_v.x;
+            t_max_v.x = t_max_v.x + t_del_v.x;
+            lv.x      = lv.x + step_i.x;
+            v_n       = vec3<f32>(-step_f.x, 0.0, 0.0);
+          } else if (t_max_v.y <= t_max_v.z) {
+            t_v       = t_max_v.y;
+            t_max_v.y = t_max_v.y + t_del_v.y;
+            lv.y      = lv.y + step_i.y;
+            v_n       = vec3<f32>(0.0, -step_f.y, 0.0);
+          } else {
+            t_v       = t_max_v.z;
+            t_max_v.z = t_max_v.z + t_del_v.z;
+            lv.z      = lv.z + step_i.z;
+            v_n       = vec3<f32>(0.0, 0.0, -step_f.z);
+          }
+        }
+      }
+
+      if (t_max_b.x <= t_max_b.y && t_max_b.x <= t_max_b.z) {
+        t_cur     = t_max_b.x;
+        t_max_b.x = t_max_b.x + t_del_b.x;
+        bc.x      = bc.x + step_i.x;
+        cur_n     = vec3<f32>(-step_f.x, 0.0, 0.0);
+      } else if (t_max_b.y <= t_max_b.z) {
+        t_cur     = t_max_b.y;
+        t_max_b.y = t_max_b.y + t_del_b.y;
+        bc.y      = bc.y + step_i.y;
+        cur_n     = vec3<f32>(0.0, -step_f.y, 0.0);
+      } else {
+        t_cur     = t_max_b.z;
+        t_max_b.z = t_max_b.z + t_del_b.z;
+        bc.z      = bc.z + step_i.z;
+        cur_n     = vec3<f32>(0.0, 0.0, -step_f.z);
+      }
+    }
+
+    return vec4<f32>(gamma_encode(bg), 1.0);
+  }
+
+  // =========================================================================
+  // MODE 1: CONFOCAL VOLUMETRIC CLOUD (Beer-Lambert + Empty-Brick Skip + Rays)
+  // =========================================================================
+  let az       = max(1u, mb >> (ash * 2u));
+  let a_dim    = vec3<f32>(f32(ag * 10u), f32(ag * 10u), f32(az * 10u));
+  let dt_fine  = clamp(gn * (1.0 / 192.0), 0.45, 2.2);
+  let dens_k   = u.u11.y * 1.45;
+  let ray_k    = u.u11.z;
+  let px_hash  = pcg_hash((u32(in.pos.x) * 1973u) ^ (u32(in.pos.y) * 9277u));
+  let jit      = rand01(px_hash);
+
+  var t     = t_start + jit * dt_fine;
+  var acc   = vec3<f32>(0.0);
+  var trans = 1.0;
+
+  for (var iter = 0u; iter < 320u; iter = iter + 1u) {
+    if (t >= t_far || trans < 0.012) { break; }
+    let p  = ro + rd * t;
+    let bc = clamp(vec3<i32>(floor(p * 0.125)), vec3<i32>(0), vec3<i32>(pt_i - 1));
+    let sl = textureLoad(page_tex, bc, 0).x;
+
+    if (sl >= mb) {
+      // Empty 8^3 brick: jump straight to brick exit + optional Tyndall god-ray scatter!
+      let b_lo  = vec3<f32>(bc * 8);
+      let b_hi  = b_lo + vec3<f32>(8.0);
+      let tb    = max((b_lo - ro) * inv_rd, (b_hi - ro) * inv_rd);
+      let t_nxt = max(t + dt_fine, min(t_far, min(min(tb.x, tb.y), tb.z)) + 0.05);
+      if (ray_k > 0.02) {
+        let mid_p = ro + rd * (0.5 * (t + t_nxt));
+        let ls    = eval_light_rig(mid_p, gn, u.u3.x, time_s, u.u7.xyz);
+        let sh    = eval_mip_shadow(mid_p, ls.dir, ls.max_dist, gn, inv_gn, wall_mode, u.u3.z);
+        let phase = 0.25 + 0.75 * pow(max(0.0, dot(rd, -ls.dir)), 4.0);
+        acc = acc + trans * ls.col * (sh * phase * ray_k * 0.0022 * (t_nxt - t));
+      }
+      t = t_nxt;
+      continue;
+    }
+
+    let ab    = vec3<f32>(f32(sl & (ag - 1u)), f32((sl >> ash) & (ag - 1u)), f32(sl >> (ash * 2u)));
+    let loc_p = (p - vec3<f32>(bc * 8)) + vec3<f32>(1.0);
+    let a_uvw = (ab * 10.0 + loc_p) / a_dim;
+    let samp  = max(vec4<f32>(0.0), textureSampleLevel(atlas_tex, atlas_samp, a_uvw, 0.0));
+
+    if (samp.w > 0.015) {
+      let ls  = eval_light_rig(p, gn, u.u3.x, time_s, u.u7.xyz);
+      let sh  = eval_mip_shadow(p, ls.dir, ls.max_dist, gn, inv_gn, wall_mode, u.u3.z);
+      let gh  = 1.1 / a_dim;
+      let gx  = textureSampleLevel(atlas_tex, atlas_samp, a_uvw + vec3<f32>(gh.x, 0.0, 0.0), 0.0).w
+              - textureSampleLevel(atlas_tex, atlas_samp, a_uvw - vec3<f32>(gh.x, 0.0, 0.0), 0.0).w;
+      let gy  = textureSampleLevel(atlas_tex, atlas_samp, a_uvw + vec3<f32>(0.0, gh.y, 0.0), 0.0).w
+              - textureSampleLevel(atlas_tex, atlas_samp, a_uvw - vec3<f32>(0.0, gh.y, 0.0), 0.0).w;
+      let gz  = textureSampleLevel(atlas_tex, atlas_samp, a_uvw + vec3<f32>(0.0, 0.0, gh.z), 0.0).w
+              - textureSampleLevel(atlas_tex, atlas_samp, a_uvw - vec3<f32>(0.0, 0.0, gh.z), 0.0).w;
+      let gl  = length(vec3<f32>(gx, gy, gz));
+      var shade = u.u11.w + 0.65 * sh * u.u3.y * ls.att;
+      var spec  = 0.0;
+      if (gl > 0.01) {
+        let vn  = -vec3<f32>(gx, gy, gz) / gl;
+        let ndl = 0.35 + 0.65 * max(0.0, dot(vn, ls.dir));
+        shade   = u.u11.w + ndl * sh * u.u3.y * ls.att;
+        let hv  = normalize(ls.dir - rd);
+        spec    = pow(max(0.0, dot(vn, hv)), 20.0) * sh * 0.45;
+      }
+      let alpha = 1.0 - exp(-samp.w * dens_k * dt_fine * 0.45);
+      let emit  = samp.xyz * (shade + u.u3.w * (0.45 + 0.45 * samp.w)) + ls.col * spec;
+      acc   = acc + trans * alpha * emit;
+      trans = trans * (1.0 - alpha);
+    }
+
+    t = t + dt_fine;
+  }
+
+  let final_col = acc + trans * bg;
+  return vec4<f32>(gamma_encode(final_col), 1.0);
+}
+"]))
+)

@@ -1,0 +1,1015 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CA Workshop — 3D Sparse-Brick Cellular Automata &amp; Morphogenesis Synth</title>
+  <link rel="icon" href="data:," />
+  <meta name="description" content="Real-time 64³–1024³ sparse-brick WebGPU 3D Cellular Automata &amp; PDE Workshop with live WGSL rule hot-swapping, shaded voxel DDA + AO, and volumetric raymarching." />
+  <style>
+    :root {
+      --bg-panel: rgba(8, 13, 24, 0.88);
+      --bg-card: rgba(14, 22, 38, 0.82);
+      --border: rgba(78, 138, 204, 0.34);
+      --border-hi: rgba(108, 228, 255, 0.72);
+      --cyan: #6ce4ff;
+      --mint: #5dffb6;
+      --gold: #ffd470;
+      --coral: #ff7a8a;
+      --text: #e4eefb;
+      --muted: #8ea8c8;
+      --mono: "JetBrains Mono", "Fira Code", "SFMono-Regular", Consolas, monospace;
+      --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      overflow: hidden; background: #040811; color: var(--text);
+      font-family: var(--sans); user-select: none;
+    }
+    canvas#canvas {
+      position: fixed; inset: 0; width: 100vw; height: 100vh;
+      display: block; outline: none;
+    }
+
+    /* Boot / No-WebGPU Banner */
+    #boot-banner {
+      position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+      padding: 18px 26px; border-radius: 12px;
+      background: rgba(7, 13, 25, 0.94); border: 1px solid var(--border-hi);
+      box-shadow: 0 18px 50px rgba(0, 0, 0, 0.7);
+      font-family: var(--mono); font-size: 13px; color: var(--cyan);
+      z-index: 50; text-align: center; max-width: 460px; line-height: 1.55;
+      transition: opacity 0.25s ease;
+    }
+    #boot-banner.error { border-color: var(--coral); color: #ffd2d8; }
+
+    /* Top-Left Telemetry & Transport HUD */
+    #top-hud {
+      position: fixed; top: 12px; left: 12px; z-index: 20;
+      display: flex; flex-direction: column; gap: 8px; pointer-events: auto;
+    }
+    .hud-bar {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      padding: 8px 12px; border-radius: 10px;
+      background: var(--bg-panel); border: 1px solid var(--border);
+      backdrop-filter: blur(12px);
+      font-family: var(--mono); font-size: 11.5px;
+    }
+    .brand {
+      font-weight: 800; letter-spacing: 0.06em; color: var(--cyan);
+      margin-right: 4px; font-size: 12.5px;
+    }
+    .stat-pill {
+      padding: 2px 7px; border-radius: 6px;
+      background: rgba(20, 34, 58, 0.85); border: 1px solid rgba(90, 145, 205, 0.25);
+      color: var(--text); white-space: nowrap;
+    }
+    .stat-pill b { color: var(--mint); font-weight: 700; }
+    .stat-pill.warn b { color: var(--coral); }
+
+    button, select {
+      font-family: var(--mono); font-size: 11px; color: var(--text);
+      background: rgba(22, 36, 62, 0.9); border: 1px solid var(--border);
+      border-radius: 6px; padding: 5px 9px; cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    button:hover, select:hover {
+      border-color: var(--border-hi); background: rgba(32, 54, 92, 0.95);
+    }
+    button.active {
+      background: linear-gradient(135deg, rgba(42, 125, 175, 0.92), rgba(34, 96, 150, 0.92));
+      border-color: var(--cyan); color: #fff; font-weight: 700;
+    }
+    button.accent {
+      background: linear-gradient(135deg, rgba(28, 138, 108, 0.92), rgba(22, 98, 118, 0.92));
+      border-color: var(--mint); color: #fff; font-weight: 700;
+    }
+
+    /* Right Control Rack */
+    #rack-toggle {
+      position: fixed; top: 12px; right: 12px; z-index: 30;
+      padding: 6px 11px; font-weight: 700;
+    }
+    #rack {
+      position: fixed; top: 48px; right: 12px; bottom: 12px; width: 392px;
+      max-width: calc(100vw - 24px); z-index: 25;
+      display: flex; flex-direction: column; gap: 9px;
+      padding: 11px; border-radius: 12px;
+      background: var(--bg-panel); border: 1px solid var(--border);
+      backdrop-filter: blur(14px); overflow-y: auto;
+      box-shadow: 0 16px 44px rgba(0, 0, 0, 0.55);
+    }
+    #rack.hidden, #top-hud.hidden, #hint-bar.hidden { display: none; }
+
+    .card {
+      background: var(--bg-card); border: 1px solid rgba(74, 126, 186, 0.26);
+      border-radius: 9px; padding: 9px 10px;
+      display: flex; flex-direction: column; gap: 7px;
+    }
+    .card-hdr {
+      display: flex; justify-content: space-between; align-items: center;
+      font-family: var(--mono); font-size: 11px; font-weight: 700;
+      letter-spacing: 0.05em; color: var(--cyan); text-transform: uppercase;
+    }
+    .preset-grid {
+      display: grid; grid-template-columns: repeat(2, 1fr); gap: 5px;
+    }
+    .preset-btn {
+      text-align: left; padding: 6px 8px; line-height: 1.25;
+      display: flex; flex-direction: column; gap: 2px;
+    }
+    .preset-btn .p-title { font-weight: 700; color: #f2f8ff; font-size: 11px; }
+    .preset-btn .p-sub   { font-size: 9.5px; color: var(--muted); }
+    .preset-btn.active {
+      background: linear-gradient(135deg, rgba(35, 108, 158, 0.92), rgba(26, 72, 124, 0.92));
+      border-color: var(--cyan);
+    }
+
+    .row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 11.5px;
+    }
+    .row label {
+      color: var(--muted); font-family: var(--mono); font-size: 10.5px;
+      flex: 1 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .row input[type="range"] {
+      flex: 0 0 148px; accent-color: var(--cyan); cursor: pointer; height: 4px;
+    }
+    .val-box {
+      flex: 0 0 48px; text-align: right; font-family: var(--mono);
+      font-size: 10.5px; color: var(--gold);
+    }
+    .seg-row { display: flex; gap: 5px; flex-wrap: wrap; }
+    .seg-row > button { flex: 1 1 auto; }
+
+    textarea#wgsl-ed {
+      width: 100%; min-height: 215px; resize: vertical;
+      background: #050a14; color: #d8eeff;
+      border: 1px solid rgba(86, 148, 214, 0.38); border-radius: 7px;
+      padding: 8px 9px; font-family: var(--mono); font-size: 11px;
+      line-height: 1.42; tab-size: 2; user-select: text; outline: none;
+    }
+    textarea#wgsl-ed:focus { border-color: var(--cyan); }
+
+    #compile-status {
+      font-family: var(--mono); font-size: 10.5px; padding: 5px 8px;
+      border-radius: 6px; background: rgba(16, 38, 32, 0.75);
+      border: 1px solid rgba(93, 255, 182, 0.35); color: var(--mint);
+      white-space: pre-wrap; word-break: break-word; user-select: text;
+    }
+    #compile-status.err {
+      background: rgba(54, 16, 24, 0.85);
+      border-color: var(--coral); color: #ffc2ca;
+    }
+
+    #hint-bar {
+      position: fixed; left: 12px; bottom: 12px; z-index: 15;
+      padding: 6px 11px; border-radius: 8px;
+      background: rgba(7, 12, 22, 0.78); border: 1px solid var(--border);
+      font-family: var(--mono); font-size: 10.5px; color: var(--muted);
+      pointer-events: none;
+    }
+    #hint-bar b { color: var(--cyan); }
+  </style>
+</head>
+<body>
+  <canvas id="canvas" oncontextmenu="event.preventDefault()"></canvas>
+
+  <div id="boot-banner">Initializing Sparse-Brick 3D WebGPU CA Workshop…</div>
+
+  <button id="rack-toggle" title="Toggle UI Rack [H]">◂ Hide UI [H]</button>
+
+  <div id="top-hud">
+    <div class="hud-bar">
+      <span class="brand">◆ CA WORKSHOP</span>
+      <span class="stat-pill">Gen <b id="st-step">0</b></span>
+      <span class="stat-pill"><b id="st-fps">--</b> FPS</span>
+      <span class="stat-pill"><b id="st-sps">--</b> gen/s</span>
+      <span class="stat-pill">Cells <b id="st-vox">0</b></span>
+      <span class="stat-pill" id="pill-bricks">Bricks <b id="st-brk">0/0</b></span>
+    </div>
+    <div class="hud-bar">
+      <button id="btn-pause" title="Pause / Resume [Space]">⏸ Pause</button>
+      <button id="btn-step" title="Advance 1 Exact Generation [.]">⏭ Step +1</button>
+      <button id="btn-reset" class="accent" title="Reset &amp; Re-Seed [R]">⟲ Reset Seed</button>
+      <button id="btn-spark" title="Inject 1-Voxel Center Spark">✦ Center Spark</button>
+      <button id="btn-bmsave" title="Bookmark GPU State">★ Mark</button>
+      <button id="btn-bmload" title="Restore Bookmarked State" disabled>↺ Restore</button>
+      <button id="btn-recenter" title="Recenter Camera">⌖ Cam</button>
+      <button id="btn-spin" class="active" title="Turntable Orbit">↻ Spin</button>
+    </div>
+  </div>
+
+  <div id="rack">
+    <!-- 1. Starter Rule Cartridge Rack -->
+    <div class="card">
+      <div class="card-hdr">
+        <span>1. Rule Cartridges (Click to Load)</span>
+        <span id="active-rule-tag" style="color:var(--gold)">Tetrix</span>
+      </div>
+      <div class="preset-grid" id="preset-grid"></div>
+    </div>
+
+    <!-- 2. Arena, Seed & Clock -->
+    <div class="card">
+      <div class="card-hdr"><span>2. Sparse Arena, Seed &amp; Clock</span></div>
+      <div class="row">
+        <label>Arena Grid (Sparse 8³ Bricks)</label>
+        <select id="sel-grid">
+          <option value="64">64³ (262K vox)</option>
+          <option value="128" selected>128³ (2.1M vox)</option>
+          <option value="256">256³ (16.8M vox)</option>
+          <option value="512">512³ (134M vox)</option>
+          <option value="1024">1024³ (1.07B vox)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>Initial Seed Pattern</label>
+        <select id="sel-seed">
+          <option value="0">0 · 1-Voxel Center Spark</option>
+          <option value="1" selected>1 · 1-Voxel Corner Spark (N/8)</option>
+          <option value="2">2 · Symmetric 3×3×3 Crystal</option>
+          <option value="3">3 · Seeded Noise Sphere</option>
+          <option value="4">4 · Twisted 3D Torus Ring</option>
+          <option value="5">5 · Empty Sterile Canvas</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>Boundary Mode</label>
+        <select id="sel-wall">
+          <option value="1" selected>Bounded Glass Box (Absorb)</option>
+          <option value="0">Periodic 3-Torus (Wrap)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>Tick Rate (Hz, 60 = Full Rate)</label>
+        <input type="range" id="sl-hz" min="1" max="60" step="1" value="8" />
+        <span class="val-box" id="vl-hz">8 Hz</span>
+      </div>
+      <div class="row">
+        <label>Substeps / Frame (@ 60 Hz)</label>
+        <input type="range" id="sl-sub" min="1" max="16" step="1" value="1" />
+        <span class="val-box" id="vl-sub">1×</span>
+      </div>
+      <div class="row">
+        <label>PDE Time Step (ctx.dt)</label>
+        <input type="range" id="sl-dt" min="0.02" max="1.00" step="0.01" value="0.25" />
+        <span class="val-box" id="vl-dt">0.25</span>
+      </div>
+      <div class="row">
+        <label>Seed Radius (Sphere / Ring)</label>
+        <input type="range" id="sl-srad" min="2" max="32" step="0.5" value="8" />
+        <span class="val-box" id="vl-srad">8.0</span>
+      </div>
+      <div class="seg-row">
+        <button id="btn-warp" title="Uncapped Headless GPU Warp">🚀 Headless Warp: OFF</button>
+      </div>
+    </div>
+
+    <!-- 3. Live WGSL Rule Editor & @param Sliders -->
+    <div class="card">
+      <div class="card-hdr">
+        <span>3. Live WGSL Rule (step_cell)</span>
+        <span style="font-size:9.5px;color:var(--muted)">Ctrl+Enter</span>
+      </div>
+      <div id="dyn-params"></div>
+      <textarea id="wgsl-ed" spellcheck="false"></textarea>
+      <div class="seg-row">
+        <button id="btn-compile" class="accent">⚡ Compile &amp; Hot-Swap</button>
+        <button id="btn-compile-reset">⚡ Compile + Reset</button>
+      </div>
+      <div id="compile-status">✓ Ready — 10³ Shared-Memory Halo + Multi-Scale Mip Shells</div>
+    </div>
+
+    <!-- 4. Dual-Mode 3D Optics, MRI Cutaway & Brush -->
+    <div class="card">
+      <div class="card-hdr"><span>4. 3D Optics, Cutaway &amp; RMB Brush</span></div>
+      <div class="seg-row">
+        <button id="btn-rmode-vox" class="active">▣ Shaded Voxel Cubes</button>
+        <button id="btn-rmode-vol">☁ Volumetric Glow</button>
+      </div>
+      <div class="row">
+        <label>Color Palette</label>
+        <select id="sel-pal">
+          <option value="0" selected>0 · Rule Native RGB</option>
+          <option value="1">1 · 3D Coordinate Prism</option>
+          <option value="2">2 · State Thermal Plasma</option>
+          <option value="3">3 · Radial Shell Iridescence</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>Right-Click 3D Brush Tool</label>
+        <select id="sel-brush">
+          <option value="1" selected>✦ Plant 1-Voxel Spark</option>
+          <option value="2">● Plant Seed Sphere</option>
+          <option value="3">✂ Carve / Bite Cavity (Alt+LMB)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>Brush / Bite Radius</label>
+        <input type="range" id="sl-brad" min="1.5" max="24" step="0.5" value="5.0" />
+        <span class="val-box" id="vl-brad">5.0</span>
+      </div>
+      <div class="row">
+        <label>Voxel Edge Bevel</label>
+        <input type="range" id="sl-edge" min="0" max="1.0" step="0.02" value="0.32" />
+        <span class="val-box" id="vl-edge">0.32</span>
+      </div>
+      <div class="row">
+        <label>Voxel Ambient Occlusion</label>
+        <input type="range" id="sl-ao" min="0" max="1.5" step="0.05" value="0.85" />
+        <span class="val-box" id="vl-ao">0.85</span>
+      </div>
+      <div class="row">
+        <label>Emissive Core Glow</label>
+        <input type="range" id="sl-glow" min="0" max="2.0" step="0.05" value="0.45" />
+        <span class="val-box" id="vl-glow">0.45</span>
+      </div>
+      <div class="row">
+        <label>MRI Cutaway Slice</label>
+        <input type="range" id="sl-mri" min="0" max="0.92" step="0.01" value="0.00" />
+        <span class="val-box" id="vl-mri">0.00</span>
+      </div>
+      <div class="row">
+        <label>MRI Plane &amp; Lighting</label>
+        <select id="sel-mri-plane" style="flex:1">
+          <option value="0">Cut: Camera</option>
+          <option value="1">Cut: Y Horiz</option>
+          <option value="2">Cut: X Sagittal</option>
+          <option value="3">Cut: Z Coronal</option>
+        </select>
+        <select id="sel-light" style="flex:1">
+          <option value="0">Sun Canopy</option>
+          <option value="1">Orbiting Sun</option>
+          <option value="2">Cursor Lamp</option>
+        </select>
+        <select id="sel-bg" style="flex:1">
+          <option value="0">Dark Lab</option>
+          <option value="1">Deep Space</option>
+          <option value="2">Slate</option>
+          <option value="3">OLED #000</option>
+        </select>
+      </div>
+    </div>
+  </div>
+
+  <div id="hint-bar">
+    <b>LMB</b> Orbit · <b>Shift+LMB / MMB</b> Pan · <b>Wheel</b> Zoom · <b>RMB</b> 3D Spark/Brush · <b>Alt+LMB</b> Bite Cavity · <b>Space</b> Pause · <b>.</b> Step · <b>V</b> Voxel/Cloud · <b>H</b> UI
+  </div>
+
+  <script>
+    // =========================================================================
+    // 10 Curated 3D Rule Cartridges (Fractals, Generations & Multi-Scale PDEs)
+    // =========================================================================
+    const CARTRIDGES = [
+      {
+        id: "tetrix",
+        title: "Sierpinski Tetrix",
+        sub: "Platonic FCC 3D Tetrahedron",
+        seed: 1, render: 0, hz: 8, substeps: 1, dt: 0.25, srad: 6, wall: 1,
+        code: `// @param x: Crystal Latch | 1.00 | 0.0 | 1.0 | 1.0
+// @param y: Crystal Glow  | 0.92 | 0.2 | 1.5 | 0.05
+// @param z: Prism Cycles  | 1.15 | 0.2 | 3.0 | 0.05
+// @param w: Wave Spark    | 0.60 | 0.0 | 1.0 | 0.05
+
+fn step_cell(ctx: CellCtx) -> vec4<f32> {
+  // Exact Platonic 3D Sierpinski Tetrahedron (FCC Simplex over F_2)!
+  // All 6 edges of {(0,0,0),(-1,-1,0),(-1,0,-1),(0,-1,-1)} have length sqrt(2).
+  let s0 = ctx.step == 0u;
+  let w0 = select(0u, 1u, nb(ctx,  0,  0,  0).w >= 1.5 || (s0 && nb(ctx,  0,  0,  0).w >= 0.5));
+  let w1 = select(0u, 1u, nb(ctx, -1, -1,  0).w >= 1.5 || (s0 && nb(ctx, -1, -1,  0).w >= 0.5));
+  let w2 = select(0u, 1u, nb(ctx, -1,  0, -1).w >= 1.5 || (s0 && nb(ctx, -1,  0, -1).w >= 0.5));
+  let w3 = select(0u, 1u, nb(ctx,  0, -1, -1).w >= 1.5 || (s0 && nb(ctx,  0, -1, -1).w >= 0.5));
+  let parity_on = ((w0 + w1 + w2 + w3) & 1u) == 1u;
+
+  let next_step   = ctx.step + 1u;
+  let is_mersenne = ((next_step + 1u) & next_step) == 0u;
+  let latch_on    = ctx.p.x >= 0.5;
+  let now_cryst   = (latch_on && ctx.me.w >= 0.5) || (latch_on && is_mersenne && parity_on);
+
+  if (!parity_on && !now_cryst) { return vec4<f32>(0.0); }
+  let prism    = spectral_tint(fract((ctx.uvw.x * 0.9 + ctx.uvw.y * 0.7 + ctx.uvw.z * 1.1) * ctx.p.z));
+  let wave_col = mix(prism, vec3<f32>(0.55, 0.98, 1.00), ctx.p.w);
+  return vec4<f32>(select(prism * ctx.p.y, wave_col, parity_on), select(1.0, 2.0, parity_on));
+}`
+      },
+      {
+        id: "stella",
+        title: "Centered Sierpinski",
+        sub: "Symmetric 8-Octant Tetrix",
+        seed: 0, render: 0, hz: 6, substeps: 1, dt: 0.25, srad: 6, wall: 1,
+        code: `// @param x: Mersenne Latch | 1.00 | 0.0 | 1.0 | 1.0
+// @param y: Ember Trail    | 0.00 | 0.0 | 0.85 | 0.05
+// @param z: Rainbow Scale  | 1.40 | 0.2 | 3.5 | 0.05
+// @param w: Core Brilliance| 0.95 | 0.3 | 1.5 | 0.05
+
+fn step_cell(ctx: CellCtx) -> vec4<f32> {
+  // 4 Alternating Cube Corners (+1,+1,+1), (+1,-1,-1), (-1,+1,-1), (-1,-1,+1)
+  // Expands symmetrically from a single 1-voxel center spark!
+  let s0 = ctx.step == 0u;
+  let c0 = select(0u, 1u, nb(ctx,  1,  1,  1).w >= 1.5 || (s0 && nb(ctx,  1,  1,  1).w >= 0.5));
+  let c1 = select(0u, 1u, nb(ctx,  1, -1, -1).w >= 1.5 || (s0 && nb(ctx,  1, -1, -1).w >= 0.5));
+  let c2 = select(0u, 1u, nb(ctx, -1,  1, -1).w >= 1.5 || (s0 && nb(ctx, -1,  1, -1).w >= 0.5));
+  let c3 = select(0u, 1u, nb(ctx, -1, -1,  1).w >= 1.5 || (s0 && nb(ctx, -1, -1,  1).w >= 0.5));
+  let wave_on = ((c0 + c1 + c2 + c3) & 1u) == 1u;
+
+  let next_step   = ctx.step + 1u;
+  let is_mersenne = ((next_step + 1u) & next_step) == 0u;
+  let latch_on    = ctx.p.x >= 0.5;
+  let latched     = (latch_on && ctx.me.w >= 0.9 && ctx.me.w < 1.5) || (latch_on && is_mersenne && wave_on);
+
+  if (wave_on) {
+    let col = mix(spectral_tint(fract(length(ctx.centered) * ctx.p.z)), vec3<f32>(0.6, 0.98, 1.0), 0.45);
+    return vec4<f32>(col * ctx.p.w, 2.0);
+  }
+  if (latched) {
+    let col = spectral_tint(fract(length(ctx.centered) * ctx.p.z + ctx.uvw.y * 0.35));
+    return vec4<f32>(col * ctx.p.w, 1.0);
+  }
+  let fade = ctx.me.w * ctx.p.y;
+  if (fade > 0.10) { return vec4<f32>(ctx.me.xyz * 0.84, min(0.85, fade)); }
+  return vec4<f32>(0.0);
+}`
+      },
+      {
+        id: "fredkin",
+        title: "Fredkin Octahedron",
+        sub: "6-Face Parity Diamond",
+        seed: 0, render: 0, hz: 5, substeps: 1, dt: 0.25, srad: 6, wall: 1,
+        code: `// @param x: Include Self   | 1.00 | 0.0 | 1.0 | 1.0
+// @param y: Ember Decay    | 0.55 | 0.0 | 0.88 | 0.02
+// @param z: Palette Freq   | 1.60 | 0.2 | 4.0 | 0.05
+// @param w: Tint Shift     | 0.15 | 0.0 | 1.0 | 0.02
+
+fn step_cell(ctx: CellCtx) -> vec4<f32> {
+  // 6-Face Von Neumann Parity Replicator -> Nested Fractal Octahedra!
+  let self_b = select(0u, alive(ctx, 0, 0, 0), ctx.p.x >= 0.5);
+  let vn     = count_vn(ctx);
+  let on     = ((vn + self_b) & 1u) == 1u;
+
+  if (on) {
+    let manhattan = abs(ctx.centered.x) + abs(ctx.centered.y) + abs(ctx.centered.z);
+    let col = spectral_tint(fract(manhattan * ctx.p.z + ctx.p.w));
+    return vec4<f32>(col, 1.0);
+  }
+  let trail = min(0.45, ctx.me.w) * ctx.p.y;
+  if (trail > 0.09) {
+    return vec4<f32>(ctx.me.xyz * 0.78, trail);
+  }
+  return vec4<f32>(0.0);
+}`
+      },
+      {
+        id: "ulam",
+        title: "Ulam Cathedral",
+        sub: "Immortal 1-Neighbor Crystal",
+        seed: 0, render: 0, hz: 6, substeps: 1, dt: 0.25, srad: 6, wall: 1,
+        code: `// @param x: Allow Edge Tip | 0.00 | 0.0 | 1.0 | 1.0
+// @param y: Gen Color Step | 0.035| 0.005| 0.15| 0.005
+// @param z: Spire Hue Base | 0.58 | 0.0 | 1.0 | 0.02
+// @param w: Tip Glow Boost | 1.25 | 0.5 | 2.0 | 0.05
+
+fn step_cell(ctx: CellCtx) -> vec4<f32> {
+  // Ulam-Warburton 3D Crystal: immortal once born; empty cell crystallizes
+  // iff EXACTLY ONE orthogonal face neighbor is alive!
+  if (ctx.me.w >= 0.5) {
+    // Cool freshly-grown crystal tip smoothly down to mature mineral tint
+    let cool = mix(ctx.me.xyz, ctx.me.xyz * 0.96, 0.25);
+    return vec4<f32>(max(vec3<f32>(0.08), cool), 1.0);
+  }
+  let vn = count_vn(ctx);
+  let ed = count_edges(ctx);
+  let born = (vn == 1u) || (ctx.p.x >= 0.5 && vn == 0u && ed == 1u && (ctx.step % 3u == 0u));
+  if (born) {
+    let col = spectral_tint(fract(ctx.p.z + f32(ctx.step) * ctx.p.y)) * ctx.p.w;
+    return vec4<f32>(col, 1.35);
+  }
+  return vec4<f32>(0.0);
+}`
+      },
+      {
+        id: "menger",
+        title: "Menger Sponge CA",
+        sub: "Cubic Edge-Frame Fractal",
+        seed: 0, render: 0, hz: 5, substeps: 1, dt: 0.25, srad: 6, wall: 1,
+        code: `// @param x: Mersenne Latch | 1.00 | 0.0 | 1.0 | 1.0
+// @param y: Frame Contrast | 1.05 | 0.4 | 1.6 | 0.05
+// @param z: Hue Scale      | 1.20 | 0.2 | 3.0 | 0.05
+// @param w: Gold Bias      | 0.12 | 0.0 | 1.0 | 0.02
+
+fn step_cell(ctx: CellCtx) -> vec4<f32> {
+  // 20-Term Cubic Frame Polynomial (12 edges + 8 corners, 0 faces/center!) over F_2:
+  // At Mersenne steps 2^k - 1, carves hollow Menger-like 3D architectural scaffolds!
+  let s0 = ctx.step == 0u;
+  var sum = 0u;
+  for (var dz = -1; dz <= 1; dz = dz + 1) {
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+      for (var dx = -1; dx <= 1; dx = dx + 1) {
+        let man = abs(dx) + abs(dy) + abs(dz);
+        if (man >= 2) {
+          let w = nb(ctx, dx, dy, dz).w;
+          if (w >= 1.5 || (s0 && w >= 0.5)) { sum = sum + 1u; }
+        }
+      }
+    }
+  }
+  let wave_on     = (sum & 1u) == 1u;
+  let next_step   = ctx.step + 1u;
+  let is_mersenne = ((next_step + 1u) & next_step) == 0u;
+  let latch_on    = ctx.p.x >= 0.5;
+  let cryst       = (latch_on && ctx.me.w >= 0.5) || (latch_on && is_mersenne && wave_on);
+
+  if (!wave_on && !cryst) { return vec4<f32>(0.0); }
+  let box_r = max(max(abs(ctx.centered.x), abs(ctx.centered.y)), abs(ctx.centered.z));
+  let col   = spectral_tint(fract(box_r * ctx.p.z + ctx.p.w)) * ctx.p.y;
+  return vec4<f32>(select(col, mix(col, vec3<f32>(1.0, 0.92, 0.65), 0.55), wave_on), select(1.0, 2.0, wave_on));
+}`
+      },
+      {
+        id: "pyroclastic",
+        title: "Pyroclastic 4-7/6-8",
+        sub: "3D Generations Fireball",
+        seed: 2, render: 0, hz: 16, substeps: 1, dt: 0.25, srad: 6, wall: 1,
+        code: `// @param x: Refract States | 10.0 | 4.0 | 18.0 | 1.0
+// @param y: Birth Min      | 4.0  | 3.0 | 8.0  | 1.0
+// @param z: Birth Max      | 7.0  | 4.0 | 12.0 | 1.0
+// @param w: Survive Min    | 6.0  | 3.0 | 10.0 | 1.0
+
+fn step_cell(ctx: CellCtx) -> vec4<f32> {
+  // Classic 3D Generations: Pyroclastic (Survive 6..8 / Birth 4..7 / 10 states)
+  let n_states = max(3.0, floor(ctx.p.x + 0.5));
+  let b_min    = u32(max(1.0, ctx.p.y));
+  let b_max    = u32(max(ctx.p.y, ctx.p.z));
+  let s_min    = u32(max(1.0, ctx.p.w));
+  let s_max    = s_min + 2u;
+
+  let st = floor(ctx.me.w + 0.25);
+  let nf = count_firing_moore(ctx);
+
+  if (st < 0.5) {
+    if (nf >= b_min && nf <= b_max) {
+      return vec4<f32>(1.00, 0.94, 0.72, 1.0); // White-gold ignition front!
+    }
+    return vec4<f32>(0.0);
+  }
+  if (st < 1.5) {
+    if (nf >= s_min && nf <= s_max) {
+      return vec4<f32>(1.00, 0.82, 0.42, 1.0);
+    }
+    return vec4<f32>(0.95, 0.42, 0.14, 2.0);
+  }
+  let next_s = st + 1.0;
+  if (next_s >= n_states) {
+    return vec4<f32>(0.0);
+  }
+  let life_u = 1.0 - (next_s - 1.0) / n_states;
+  let ember  = heat_tint(life_u * 0.82);
+  return vec4<f32>(ember, next_s);
+}`
+      },
+      {
+        id: "amoeba445",
+        title: "445 Glider Foundry",
+        sub: "Bays 3D Life & Spaceships",
+        seed: 2, render: 0, hz: 15, substeps: 1, dt: 0.25, srad: 6, wall: 0,
+        code: `// @param x: States Count   | 5.0  | 3.0 | 12.0 | 1.0
+// @param y: Birth Exact    | 4.0  | 3.0 | 7.0  | 1.0
+// @param z: Survive Exact  | 4.0  | 3.0 | 7.0  | 1.0
+// @param w: Hue Offset     | 0.52 | 0.0 | 1.0  | 0.02
+
+fn step_cell(ctx: CellCtx) -> vec4<f32> {
+  // Famous 4/4/5 3D Generations rule: shoots orthogonal & diagonal 3D spaceships!
+  let n_states = max(3.0, floor(ctx.p.x + 0.5));
+  let b_req    = u32(ctx.p.y + 0.5);
+  let s_req    = u32(ctx.p.z + 0.5);
+  let st       = floor(ctx.me.w + 0.25);
+  let nf       = count_firing_moore(ctx);
+
+  if (st < 0.5) {
+    if (nf == b_req) {
+      return vec4<f32>(spectral_tint(fract(ctx.p.w)), 1.0);
+    }
+    return vec4<f32>(0.0);
+  }
+  if (st < 1.5 && nf == s_req) {
+    return vec4<f32>(spectral_tint(fract(ctx.p.w + 0.08)), 1.0);
+  }
+  let ns = st + 1.0;
+  if (ns >= n_states) { return vec4<f32>(0.0); }
+  let u_age = (ns - 1.0) / n_states;
+  let col   = spectral_tint(fract(ctx.p.w + u_age * 0.45)) * (1.0 - 0.55 * u_age);
+  return vec4<f32>(col, ns);
+}`
+      },
+      {
+        id: "mnca3d",
+        title: "3D Slackermanz MNCA",
+        sub: "3-Shell Multi-Scale Coral",
+        seed: 3, render: 1, hz: 30, substeps: 1, dt: 0.28, srad: 13, wall: 0,
+        code: `// @param x: Inner Shell R  | 2.60 | 1.5 | 6.0  | 0.1
+// @param y: Mid Shell R    | 5.80 | 3.5 | 12.0 | 0.2
+// @param z: Outer Shell R  | 11.2 | 6.0 | 22.0 | 0.5
+// @param w: Growth Vitality| 0.24 | 0.05| 0.55 | 0.01
+
+fn step_cell(ctx: CellCtx) -> vec4<f32> {
+  // 3D Multi-Neighborhood Cellular Automaton (3 concentric icosahedral shells!)
+  let s1 = shell_avg(ctx, ctx.p.x).w;
+  let s2 = shell_avg(ctx, ctx.p.y).w;
+  let s3 = shell_avg(ctx, ctx.p.z).w;
+
+  var delta = -0.12;
+  if (s1 >= 0.18 && s1 <= 0.46) { delta = delta + 0.34; }
+  if (s2 >= 0.22 && s2 <= 0.39) { delta = delta + 0.28; }
+  if (s2 >= 0.52)               { delta = delta - 0.36; }
+  if (s3 >= 0.12 && s3 <= 0.26) { delta = delta + 0.20; }
+  if (s3 >= 0.38)               { delta = delta - 0.30; }
+
+  let next_w = clamp(ctx.me.w + delta * ctx.p.w * 2.2, 0.0, 1.0);
+  if (next_w < 0.015) { return vec4<f32>(0.0); }
+
+  let col = spectral_tint(fract(0.58 + s1 * 0.45 - s3 * 0.65));
+  return vec4<f32>(col * (0.35 + 0.85 * next_w), next_w);
+}`
+      },
+      {
+        id: "grayscott",
+        title: "Gray-Scott Mitosis",
+        sub: "Dividing 3D Protocells",
+        seed: 3, render: 1, hz: 60, substeps: 8, dt: 0.85, srad: 9, wall: 1,
+        code: `// @param x: Feed Rate (f)  | 0.037| 0.015| 0.075| 0.001
+// @param y: Kill Rate (k)  | 0.062| 0.040| 0.075| 0.001
+// @param z: Diff Ratio Db  | 0.105| 0.060| 0.180| 0.005
+// @param w: Color Contrast | 1.85 | 0.80 | 3.00 | 0.05
+
+fn step_cell(ctx: CellCtx) -> vec4<f32> {
+  // Sparse-Brick-Native 3D Gray-Scott Reaction-Diffusion!
+  //   .x = nutrient depletion x = (1 - A)  [0 in vacuum!]
+  //   .y = autocatalyst concentration B    [0 in vacuum!]
+  let lap = laplacian19(ctx);
+  let x   = clamp(ctx.me.x, 0.0, 1.0);
+  let y   = clamp(ctx.me.y, 0.0, 1.0);
+
+  let da  = 0.21;
+  let db  = ctx.p.z;
+  let f   = ctx.p.x;
+  let k   = ctx.p.y;
+  let rxy = (1.0 - x) * y * y;
+
+  let nx  = clamp(x + ctx.dt * (da * lap.x + rxy - f * x), 0.0, 1.0);
+  let ny  = clamp(y + ctx.dt * (db * lap.y + rxy - (f + k) * y), 0.0, 1.0);
+
+  if (nx < 1e-4 && ny < 1e-4) { return vec4<f32>(0.0); }
+  let vis = clamp(ny * ctx.p.w, 0.0, 1.25);
+  // Keep .x = nx, .y = ny exact for PDE state; store glowing blue-violet in .z!
+  return vec4<f32>(nx, ny, clamp(ny * 2.4 + nx * 0.25, 0.0, 1.2), max(vis, nx * 0.06));
+}`
+      },
+      {
+        id: "scrollrings",
+        title: "BZ Scroll Rings",
+        sub: "3D Excitable Spiral Waves",
+        seed: 4, render: 1, hz: 60, substeps: 3, dt: 0.12, srad: 11, wall: 1,
+        code: `// @param x: Excitability a | 0.78 | 0.50 | 1.10 | 0.02
+// @param y: Threshold b    | 0.05 | 0.01 | 0.16 | 0.005
+// @param z: Fast Eps Inv   | 13.5 | 6.0  | 24.0 | 0.5
+// @param w: Diffusion D    | 0.55 | 0.20 | 1.10 | 0.05
+
+fn step_cell(ctx: CellCtx) -> vec4<f32> {
+  // Barkley 3D Excitable Medium -> Self-Sustaining 3D Scroll Rings & Spiral Waves!
+  //   .x = fast activator u (0 at rest), .y = slow recovery inhibitor v (0 at rest)
+  let lap = laplacian19(ctx);
+  let u_c = clamp(ctx.me.x, 0.0, 1.0);
+  let v_c = clamp(ctx.me.y, 0.0, 1.0);
+
+  let u_thr = (v_c + ctx.p.y) / max(0.15, ctx.p.x);
+  let du    = ctx.p.w * lap.x + ctx.p.z * u_c * (1.0 - u_c) * (u_c - u_thr);
+  let dv    = u_c - v_c;
+
+  let nu = clamp(u_c + ctx.dt * du, 0.0, 1.0);
+  let nv = clamp(v_c + ctx.dt * dv, 0.0, 1.0);
+  if (nu < 8e-4 && nv < 8e-4) { return vec4<f32>(0.0); }
+
+  let bz = clamp(nu * 1.25 + (1.0 - nv) * nu * 0.6, 0.0, 1.2);
+  return vec4<f32>(nu, nv, bz, max(nu, nv * 0.18));
+}`
+      }
+    ];
+
+    // =========================================================================
+    // WASM / C99 Bridge Helpers
+    // =========================================================================
+    let wasmReady = false;
+    let isPaused  = false;
+    let isSpin    = true;
+    let isWarp    = false;
+    let curRender = 0;
+
+    function caParam(id, val) {
+      if (wasmReady && Module._ca_set_param) Module._ca_set_param(id, val);
+    }
+    function caCmd(cmd) {
+      if (wasmReady && Module._ca_trigger_cmd) Module._ca_trigger_cmd(cmd);
+    }
+    function sendWGSL(src) {
+      if (!wasmReady || !Module._ca_set_custom_wgsl) return;
+      const len = lengthBytesUTF8(src) + 1;
+      const ptr = Module._malloc(len);
+      stringToUTF8(src, ptr, len);
+      Module._ca_set_custom_wgsl(ptr);
+      Module._free(ptr);
+    }
+
+    // Parse // @param x|y|z|w: Label | default | min | max | step
+    const PARAM_IDS = { x: 19, y: 20, z: 21, w: 22 };
+    function parseAndBuildParamSliders(code) {
+      const box = document.getElementById("dyn-params");
+      box.innerHTML = "";
+      const re = /^\/\/\s*@param\s+([xyzw])\s*:\s*([^|]+)\|\s*([-\d.]+)\s*\|\s*([-\d.]+)\s*\|\s*([-\d.]+)\s*\|\s*([-\d.]+)/gm;
+      let m;
+      while ((m = re.exec(code)) !== null) {
+        const ch   = m[1];
+        const lbl  = m[2].trim();
+        const defV = parseFloat(m[3]);
+        const minV = parseFloat(m[4]);
+        const maxV = parseFloat(m[5]);
+        const stpV = parseFloat(m[6]);
+        const pid  = PARAM_IDS[ch];
+
+        caParam(pid, defV);
+
+        const row = document.createElement("div");
+        row.className = "row";
+        row.style.marginBottom = "4px";
+        const lab = document.createElement("label");
+        lab.textContent = `p.${ch} · ${lbl}`;
+        const inp = document.createElement("input");
+        inp.type  = "range";
+        inp.min   = minV; inp.max = maxV; inp.step = stpV; inp.value = defV;
+        const val = document.createElement("span");
+        val.className = "val-box";
+        val.textContent = defV.toFixed(stpV < 0.01 ? 3 : 2);
+        inp.addEventListener("input", () => {
+          const v = parseFloat(inp.value);
+          val.textContent = v.toFixed(stpV < 0.01 ? 3 : 2);
+          caParam(pid, v);
+        });
+        row.appendChild(lab);
+        row.appendChild(inp);
+        row.appendChild(val);
+        box.appendChild(row);
+      }
+    }
+
+    function setSliderUI(slId, vlId, v, fmt) {
+      const sl = document.getElementById(slId);
+      const vl = document.getElementById(vlId);
+      if (sl) sl.value = v;
+      if (vl) vl.textContent = fmt(v);
+    }
+
+    function setRenderModeUI(mode) {
+      curRender = mode;
+      document.getElementById("btn-rmode-vox").classList.toggle("active", mode === 0);
+      document.getElementById("btn-rmode-vol").classList.toggle("active", mode === 1);
+      caParam(11, mode);
+    }
+
+    function loadCartridge(idx, triggerReset) {
+      const c = CARTRIDGES[idx];
+      if (!c) return;
+      document.querySelectorAll(".preset-btn").forEach((b, i) => b.classList.toggle("active", i === idx));
+      document.getElementById("active-rule-tag").textContent = c.title;
+
+      document.getElementById("sel-seed").value = String(c.seed);
+      caParam(7, c.seed);
+
+      document.getElementById("sel-wall").value = String(c.wall);
+      caParam(10, c.wall);
+
+      setRenderModeUI(c.render);
+      setSliderUI("sl-hz",   "vl-hz",   c.hz,       v => `${v} Hz`);
+      setSliderUI("sl-sub",  "vl-sub",  c.substeps, v => `${v}×`);
+      setSliderUI("sl-dt",   "vl-dt",   c.dt,       v => v.toFixed(2));
+      setSliderUI("sl-srad", "vl-srad", c.srad,     v => v.toFixed(1));
+      caParam(1, c.hz);
+      caParam(2, c.substeps);
+      caParam(0, c.dt);
+      caParam(8, c.srad);
+
+      const ed = document.getElementById("wgsl-ed");
+      ed.value = c.code;
+      parseAndBuildParamSliders(c.code);
+      sendWGSL(c.code);
+      if (triggerReset) {
+        isPaused = false;
+        caParam(3, 0);
+        syncPauseBtn();
+        caCmd(1);
+      }
+    }
+
+    function buildCartridgeGrid() {
+      const grid = document.getElementById("preset-grid");
+      CARTRIDGES.forEach((c, idx) => {
+        const btn = document.createElement("button");
+        btn.className = "preset-btn" + (idx === 0 ? " active" : "");
+        btn.innerHTML = `<span class="p-title">${c.title}</span><span class="p-sub">${c.sub}</span>`;
+        btn.addEventListener("click", () => loadCartridge(idx, true));
+        grid.appendChild(btn);
+      });
+    }
+
+    function syncPauseBtn() {
+      const b = document.getElementById("btn-pause");
+      b.textContent = isPaused ? "▶ Resume" : "⏸ Pause";
+      b.classList.toggle("active", isPaused);
+    }
+
+    // Callbacks from C99 / WebGPU Host
+    window.ca_telemetry = function(fps, sps, step, batchN, batchMs, actVox, actBrk, maxBrk, poolFull, mass, peak, gridN, hasBm, bmStep) {
+      const banner = document.getElementById("boot-banner");
+      if (banner && banner.style.display !== "none") {
+        banner.style.display = "none";
+      }
+      document.getElementById("st-step").textContent = step.toLocaleString();
+      document.getElementById("st-fps").textContent  = isWarp ? "WARP" : fps.toFixed(0);
+      document.getElementById("st-sps").textContent  = sps >= 10 ? sps.toFixed(0) : sps.toFixed(1);
+      document.getElementById("st-vox").textContent  = actVox.toLocaleString();
+      document.getElementById("st-brk").textContent  = `${actBrk}/${maxBrk}`;
+      document.getElementById("pill-bricks").classList.toggle("warn", poolFull !== 0);
+      const bmBtn = document.getElementById("btn-bmload");
+      bmBtn.disabled = !hasBm;
+      if (hasBm) bmBtn.textContent = `↺ Gen ${bmStep}`;
+    };
+
+    window.ca_on_compile = function(ok, errMsg) {
+      const st = document.getElementById("compile-status");
+      if (ok) {
+        st.className = "";
+        st.textContent = "✓ Live WGSL Pipeline Compiled & Active on GPU";
+      } else {
+        st.className = "err";
+        st.textContent = "✗ WGSL Error: " + (errMsg || "Check syntax").replace(/\|/g, "\n");
+      }
+    };
+
+    window.ca_sync_pause = function(p) {
+      isPaused = !!p;
+      syncPauseBtn();
+    };
+
+    window.ca_sync_spin = function(s) {
+      isSpin = !!s;
+      document.getElementById("btn-spin").classList.toggle("active", isSpin);
+    };
+
+    // UI Wiring
+    buildCartridgeGrid();
+    document.getElementById("wgsl-ed").value = CARTRIDGES[0].code;
+
+    function bindRange(slId, vlId, pid, fmt) {
+      const sl = document.getElementById(slId);
+      const vl = document.getElementById(vlId);
+      sl.addEventListener("input", () => {
+        const v = parseFloat(sl.value);
+        vl.textContent = fmt(v);
+        caParam(pid, v);
+      });
+    }
+    bindRange("sl-hz",   "vl-hz",   1,  v => `${v} Hz`);
+    bindRange("sl-sub",  "vl-sub",  2,  v => `${v}×`);
+    bindRange("sl-dt",   "vl-dt",   0,  v => v.toFixed(2));
+    bindRange("sl-srad", "vl-srad", 8,  v => v.toFixed(1));
+    bindRange("sl-brad", "vl-brad", 27, v => v.toFixed(1));
+    bindRange("sl-edge", "vl-edge", 13, v => v.toFixed(2));
+    bindRange("sl-ao",   "vl-ao",   14, v => v.toFixed(2));
+    bindRange("sl-glow", "vl-glow", 18, v => v.toFixed(2));
+    bindRange("sl-mri",  "vl-mri",  24, v => v.toFixed(2));
+
+    document.getElementById("sel-grid").addEventListener("change", e => caParam(6, parseFloat(e.target.value)));
+    document.getElementById("sel-seed").addEventListener("change", e => { caParam(7, parseFloat(e.target.value)); caCmd(1); });
+    document.getElementById("sel-wall").addEventListener("change", e => caParam(10, parseFloat(e.target.value)));
+    document.getElementById("sel-pal").addEventListener("change",  e => caParam(29, parseFloat(e.target.value)));
+    document.getElementById("sel-brush").addEventListener("change",e => caParam(28, parseFloat(e.target.value)));
+    document.getElementById("sel-mri-plane").addEventListener("change", e => caParam(25, parseFloat(e.target.value)));
+    document.getElementById("sel-light").addEventListener("change",     e => caParam(15, parseFloat(e.target.value)));
+    document.getElementById("sel-bg").addEventListener("change",        e => caParam(26, parseFloat(e.target.value)));
+
+    document.getElementById("btn-rmode-vox").addEventListener("click", () => setRenderModeUI(0));
+    document.getElementById("btn-rmode-vol").addEventListener("click", () => setRenderModeUI(1));
+
+    document.getElementById("btn-pause").addEventListener("click", () => {
+      isPaused = !isPaused;
+      caParam(3, isPaused ? 1 : 0);
+      syncPauseBtn();
+    });
+    document.getElementById("btn-step").addEventListener("click",     () => caCmd(4));
+    document.getElementById("btn-reset").addEventListener("click",    () => { isPaused = false; caParam(3, 0); syncPauseBtn(); caCmd(1); });
+    document.getElementById("btn-spark").addEventListener("click",    () => caCmd(2));
+    document.getElementById("btn-bmsave").addEventListener("click",   () => caCmd(5));
+    document.getElementById("btn-bmload").addEventListener("click",   () => caCmd(6));
+    document.getElementById("btn-recenter").addEventListener("click", () => caCmd(7));
+    document.getElementById("btn-spin").addEventListener("click",     () => {
+      isSpin = !isSpin;
+      caParam(34, isSpin ? 1 : 0);
+      document.getElementById("btn-spin").classList.toggle("active", isSpin);
+    });
+    document.getElementById("btn-warp").addEventListener("click", () => {
+      isWarp = !isWarp;
+      caParam(4, isWarp ? 1 : 0);
+      const b = document.getElementById("btn-warp");
+      b.textContent = isWarp ? "🚀 Headless Warp: ON" : "🚀 Headless Warp: OFF";
+      b.classList.toggle("active", isWarp);
+    });
+
+    function compileEditor(andReset) {
+      const code = document.getElementById("wgsl-ed").value;
+      parseAndBuildParamSliders(code);
+      sendWGSL(code);
+      if (andReset) caCmd(1);
+    }
+    document.getElementById("btn-compile").addEventListener("click", () => compileEditor(false));
+    document.getElementById("btn-compile-reset").addEventListener("click", () => compileEditor(true));
+
+    document.getElementById("wgsl-ed").addEventListener("keydown", e => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        compileEditor(false);
+      }
+      e.stopPropagation();
+    });
+
+    // UI Hover Guard so camera doesn't orbit while dragging sliders
+    for (const id of ["rack", "top-hud", "rack-toggle"]) {
+      const el = document.getElementById(id);
+      el.addEventListener("pointerenter", () => caParam(33, 1));
+      el.addEventListener("pointerleave", () => caParam(33, 0));
+    }
+
+    // Collapsible UI Rack
+    let uiHidden = false;
+    function toggleUI() {
+      uiHidden = !uiHidden;
+      document.getElementById("rack").classList.toggle("hidden", uiHidden);
+      document.getElementById("hint-bar").classList.toggle("hidden", uiHidden);
+      document.getElementById("rack-toggle").textContent = uiHidden ? "▸ Show UI [H]" : "◂ Hide UI [H]";
+      caParam(33, 0);
+    }
+    document.getElementById("rack-toggle").addEventListener("click", toggleUI);
+
+    window.addEventListener("keydown", e => {
+      if (document.activeElement && document.activeElement.tagName === "TEXTAREA") return;
+      const modBits = (e.shiftKey ? 1 : 0) | (e.altKey ? 2 : 0);
+      caParam(35, modBits);
+      if (e.code === "Space") {
+        e.preventDefault();
+        document.getElementById("btn-pause").click();
+      } else if (e.key === "." || e.key === "s" || e.key === "S") {
+        caCmd(4);
+      } else if (e.key === "r" || e.key === "R") {
+        document.getElementById("btn-reset").click();
+      } else if (e.key === "v" || e.key === "V") {
+        setRenderModeUI(curRender === 0 ? 1 : 0);
+      } else if (e.key === "h" || e.key === "H") {
+        toggleUI();
+      }
+    });
+    window.addEventListener("keyup", e => {
+      const modBits = (e.shiftKey ? 1 : 0) | (e.altKey ? 2 : 0);
+      caParam(35, modBits);
+    });
+
+    function syncCanvasSize() {
+      const w = window.innerWidth, h = window.innerHeight;
+      const c = document.getElementById("canvas");
+      c.width = w; c.height = h;
+      if (wasmReady && Module._ca_resize_canvas) Module._ca_resize_canvas(w, h);
+    }
+    window.addEventListener("resize", syncCanvasSize);
+
+    // WebGPU Browser Pre-Flight Check
+    if (!navigator.gpu) {
+      const b = document.getElementById("boot-banner");
+      b.classList.add("error");
+      b.innerHTML = "<b>WebGPU Not Available</b><br/>Please open in Chrome/Edge 113+, Firefox Nightly, or Safari 18+ with WebGPU enabled.";
+    } else {
+      window.Module = {
+        canvas: document.getElementById("canvas"),
+        onRuntimeInitialized: function() {
+          wasmReady = true;
+          syncCanvasSize();
+          setTimeout(() => {
+            syncCanvasSize();
+            parseAndBuildParamSliders(CARTRIDGES[0].code);
+          }, 120);
+        }
+      };
+      const sc = document.createElement("script");
+      sc.src = "index.js";
+      document.body.appendChild(sc);
+    }
+  </script>
+</body>
+</html>

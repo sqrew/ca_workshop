@@ -1,0 +1,4 @@
+src/main.o
+*.o
+*~
+.DS_Store

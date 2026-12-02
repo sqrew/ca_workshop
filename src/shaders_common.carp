@@ -1,0 +1,438 @@
+;; =============================================================================
+;; ca_workshop / src/shaders_common.carp
+;; Shared SimParams layout, Unified 2-Level 8^3 Sparse Brick Navigation,
+;; Multi-Scale World Sampler (320^3 Guttered Atlas + 128^3 5-Mip Pyramid),
+;; Palettes, Seeders (1-Voxel Spark, Corner Spark, Crystal, Soup, Ring) & Brush.
+;; =============================================================================
+
+(defmodule ShadersCommon
+
+  (def header
+    "struct SimParams {
+  u0:  vec4<f32>, // x=grid_n(64..1024), y=dt, z=step_f, w=frame_seed
+  u1:  vec4<f32>, // x=seed_mode(0..5), y=seed_radius, z=seed_density, w=wall_mode(0=Torus,1=Box)
+  u2:  vec4<f32>, // x=render_mode(0=VoxelDDA,1=VolCloud), y=vox_iso, z=edge_grid, w=ao_strength
+  u3:  vec4<f32>, // x=light_rig(0..2), y=light_int, z=shadow_dens, w=glow_emit
+  u4:  vec4<f32>, // cam_pos.xyz, aspect
+  u5:  vec4<f32>, // cam_fwd.xyz, tan_half_fov
+  u6:  vec4<f32>, // cam_right.xyz, time_sec
+  u7:  vec4<f32>, // poke_pos.xyz, poke_act (0=none, 1=spark_1vox, 2=seed_sphere, 3=carve_erase)
+  u8:  vec4<f32>, // x=cust_px, y=cust_py, z=cust_pz, w=cust_pw (live @param sliders)
+  u9:  vec4<f32>, // x=mri_slice(0..0.95), y=mri_plane(0..3), z=bg_mode(0..3), w=brush_rad
+  u10: vec4<f32>, // x=max_bricks, y=coarse_dim, z=cur_ping, w=unused
+  u11: vec4<f32>, // x=palette_mode(0..3), y=density_gain, z=god_rays, w=ambient_floor
+};
+
+const EMPTY_BRICK: u32 = 0xFFFFFFFFu;
+const CLAIM_BRICK: u32 = 0xFFFFFFFEu;
+
+fn nav_act_off(mb: u32, ping: u32) -> u32 {
+  return 16u + select(0u, mb, ping != 0u);
+}
+
+fn nav_free_off(mb: u32) -> u32 {
+  return 16u + 2u * mb;
+}
+
+fn nav_flags_off(mb: u32) -> u32 {
+  return 16u + 3u * mb;
+}
+
+fn nav_pt_off(mb: u32) -> u32 {
+  return 16u + 4u * mb;
+}
+
+fn pack_bcoord(bx: u32, by: u32, bz: u32) -> u32 {
+  return (bx & 1023u) | ((by & 1023u) << 10u) | ((bz & 1023u) << 20u);
+}
+
+fn unpack_bcoord(pk: u32) -> vec3<u32> {
+  return vec3<u32>(pk & 1023u, (pk >> 10u) & 1023u, (pk >> 20u) & 1023u);
+}
+
+fn pt_flat(bx: u32, by: u32, bz: u32, pt_dim: u32) -> u32 {
+  return (bz * pt_dim + by) * pt_dim + x_mask(bx);
+}
+
+fn x_mask(x: u32) -> u32 {
+  return x;
+}
+
+fn brick_vox_idx(slot: u32, lx: u32, ly: u32, lz: u32) -> u32 {
+  return (slot << 9u) | (lz << 6u) | (ly << 3u) | lx;
+}
+
+fn smem10_idx(sx: u32, sy: u32, sz: u32) -> u32 {
+  return (sz * 10u + sy) * 10u + sx;
+}
+
+fn nb27_idx(dx: i32, dy: i32, dz: i32) -> u32 {
+  return u32((dz + 1) * 9 + (dy + 1) * 3 + (dx + 1));
+}
+
+fn pcg_hash(inp: u32) -> u32 {
+  let st = inp * 747796405u + 2891336453u;
+  let wd = ((st >> ((st >> 28u) + 4u)) ^ st) * 277803737u;
+  return (wd >> 22u) ^ wd;
+}
+
+fn rand01(seed: u32) -> f32 {
+  return f32(pcg_hash(seed) & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+fn wrap_n(v: i32, gn_i: i32) -> u32 {
+  return u32((v + gn_i) & (gn_i - 1));
+}
+
+fn coord_n(v: i32, gn_i: i32, wall_mode: f32) -> u32 {
+  if (wall_mode > 0.5) {
+    return u32(clamp(v, 0, gn_i - 1));
+  }
+  return u32((v + gn_i) & (gn_i - 1));
+}
+
+fn samp_uvw(uvw: vec3<f32>, inv_gn: f32, wall_mode: f32) -> vec3<f32> {
+  if (wall_mode > 0.5) {
+    let h = 0.5 * inv_gn;
+    return clamp(uvw, vec3<f32>(h), vec3<f32>(1.0 - h));
+  }
+  return uvw;
+}
+
+fn spectral_tint(s: f32) -> vec3<f32> {
+  let a = vec3<f32>(0.54, 0.52, 0.58);
+  let b = vec3<f32>(0.46, 0.46, 0.42);
+  let d = vec3<f32>(0.00, 0.33, 0.67);
+  return clamp(a + b * cos(6.2831853 * (vec3<f32>(s) + d)), vec3<f32>(0.04), vec3<f32>(1.0));
+}
+
+fn heat_tint(x: f32) -> vec3<f32> {
+  let t = clamp(x, 0.0, 1.0);
+  let r = smoothstep(0.02, 0.52, t) * 1.08;
+  let g = smoothstep(0.24, 0.82, t) * 0.96;
+  let b = smoothstep(0.58, 1.00, t) * 1.05 + 0.28 * sin(t * 3.14159) * (1.0 - t);
+  return clamp(vec3<f32>(r, g, b), vec3<f32>(0.02), vec3<f32>(1.0));
+}
+
+fn eval_palette_rgba(st: vec4<f32>, uvw: vec3<f32>, pal_mode: f32) -> vec4<f32> {
+  let occ = max(0.0, st.w);
+  if (occ <= 1e-4) {
+    return vec4<f32>(0.0);
+  }
+  var rgb = max(vec3<f32>(0.0), st.xyz);
+  if (pal_mode >= 0.5 && pal_mode < 1.5) {
+    let h = fract(uvw.x * 0.55 + uvw.y * 0.35 + uvw.z * 0.45);
+    rgb = spectral_tint(h) * clamp(0.45 + 0.65 * occ, 0.25, 1.35);
+  } else if (pal_mode >= 1.5 && pal_mode < 2.5) {
+    let t = clamp(occ, 0.0, 1.0);
+    rgb = heat_tint(t);
+  } else if (pal_mode >= 2.5) {
+    let r = length(uvw - vec3<f32>(0.5)) * 1.85;
+    rgb = spectral_tint(fract(r * 1.4 - occ * 0.25));
+  } else if (rgb.x + rgb.y + rgb.z <= 1e-4) {
+    rgb = spectral_tint(fract(occ * 0.23));
+  }
+  return vec4<f32>(rgb, min(4.0, occ));
+}
+
+fn sample_world_lod(
+  coarse_t:  texture_3d<f32>,
+  atlas_t:   texture_3d<f32>,
+  page_t:    texture_3d<u32>,
+  vol_s:     sampler,
+  atlas_s:   sampler,
+  uvw_raw:   vec3<f32>,
+  grid_n:    f32,
+  mb:        u32,
+  wall_mode: f32,
+  lod:       f32
+) -> vec4<f32> {
+  let inv_gn     = 1.0 / grid_n;
+  let uvw        = samp_uvw(uvw_raw, inv_gn, wall_mode);
+  let coarse_dim = min(128.0, grid_n);
+  let lod_shift  = log2(max(1.0, grid_n / coarse_dim));
+  let c_lod      = clamp(lod - lod_shift, 0.0, 4.0);
+
+  if (lod_shift < 0.05 || lod >= lod_shift) {
+    return max(vec4<f32>(0.0), textureSampleLevel(coarse_t, vol_s, uvw, c_lod));
+  }
+
+  let uvw_w  = select(fract(uvw), uvw, wall_mode > 0.5);
+  let p_vox  = clamp(uvw_w * grid_n, vec3<f32>(0.001), vec3<f32>(grid_n - 0.001));
+  let bc     = vec3<i32>(floor(p_vox * 0.125));
+  let slot   = textureLoad(page_t, bc, 0).x;
+  var fine_v = vec4<f32>(0.0);
+  if (slot < mb) {
+    let ag    = select(select(32u, 16u, mb <= 4096u), 8u, mb <= 512u);
+    let ash   = select(select(5u, 4u, mb <= 4096u), 3u, mb <= 512u);
+    let az    = max(1u, mb >> (ash * 2u));
+    let ab    = vec3<f32>(f32(slot & (ag - 1u)), f32((slot >> ash) & (ag - 1u)), f32(slot >> (ash * 2u)));
+    let loc_p = (p_vox - vec3<f32>(bc) * 8.0) + vec3<f32>(1.0);
+    let a_dim = vec3<f32>(f32(ag * 10u), f32(ag * 10u), f32(az * 10u));
+    let a_uvw = (ab * 10.0 + loc_p) / a_dim;
+    if (lod <= 0.25) {
+      fine_v = max(vec4<f32>(0.0), textureSampleLevel(atlas_t, atlas_s, a_uvw, 0.0));
+    } else {
+      let r_t = clamp(0.34 * (exp2(min(lod, 1.85)) - 1.0), 0.0, 0.46);
+      let d   = vec3<f32>(r_t, r_t * 0.85, -r_t * 0.92) / a_dim;
+      let t0  = textureSampleLevel(atlas_t, atlas_s, a_uvw + d, 0.0);
+      let t1  = textureSampleLevel(atlas_t, atlas_s, a_uvw - d, 0.0);
+      fine_v  = max(vec4<f32>(0.0), (t0 + t1) * 0.5);
+    }
+  }
+  if (lod <= 1.75) {
+    return fine_v;
+  }
+  let coarse_v0 = max(vec4<f32>(0.0), textureSampleLevel(coarse_t, vol_s, uvw, 0.0));
+  return mix(fine_v, coarse_v0, clamp((lod - 1.75) / max(0.25, lod_shift - 1.75), 0.0, 1.0));
+}
+
+struct LightSample {
+  dir:      vec3<f32>,
+  col:      vec3<f32>,
+  att:      f32,
+  max_dist: f32,
+};
+
+fn eval_light_rig(p: vec3<f32>, gn: f32, rig: f32, time_s: f32, cursor_pos: vec3<f32>) -> LightSample {
+  var out: LightSample;
+  if (rig < 0.5) {
+    out.dir      = normalize(vec3<f32>(0.42, 0.82, 0.38));
+    out.col      = vec3<f32>(1.04, 0.99, 0.94);
+    out.att      = 1.0;
+    out.max_dist = gn * 1.5;
+    return out;
+  }
+  if (rig < 1.5) {
+    let ang      = time_s * 0.42;
+    out.dir      = normalize(vec3<f32>(cos(ang) * 0.76, 0.62, sin(ang) * 0.76));
+    out.col      = vec3<f32>(1.06, 0.95, 0.86);
+    out.att      = 1.0;
+    out.max_dist = gn * 1.5;
+    return out;
+  }
+  let dv       = cursor_pos - p;
+  let dist     = length(dv) + 1e-3;
+  out.dir      = dv / dist;
+  out.col      = vec3<f32>(0.76, 0.98, 1.12);
+  let r_fall   = dist / (0.45 * gn);
+  out.att      = 1.45 / (1.0 + r_fall * r_fall);
+  out.max_dist = dist;
+  return out;
+}
+
+// Raycast coarse Mip-0 overview along camera->poke ray so Right-Click Spark/Carve snaps onto live 3D surfaces!
+fn find_ray_target_coarse(vol_t: texture_3d<f32>, ro: vec3<f32>, focal: vec3<f32>, gn: f32, c_dim: u32, act: f32) -> vec3<f32> {
+  let dv   = focal - ro;
+  let dlen = length(dv);
+  if (dlen < 1e-4) {
+    return clamp(focal, vec3<f32>(2.0), vec3<f32>(gn - 2.0));
+  }
+  let rd     = dv / dlen;
+  let inv_rd = vec3<f32>(1.0) / select(rd, vec3<f32>(1e-6), abs(rd) < vec3<f32>(1e-6));
+  let t0     = (vec3<f32>(0.0) - ro) * inv_rd;
+  let t1     = (vec3<f32>(gn)  - ro) * inv_rd;
+  let t_near = max(0.0, max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z)));
+  let t_far  = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+  if (t_near >= t_far) {
+    return clamp(focal, vec3<f32>(2.0), vec3<f32>(gn - 2.0));
+  }
+  let step_s = max(1.0, gn / f32(c_dim));
+  let max_st = 192u;
+  var t      = t_near + 0.5 * step_s;
+  let scale  = f32(c_dim) / gn;
+  let ci_max = i32(c_dim) - 1;
+  for (var i = 0u; i < max_st; i = i + 1u) {
+    if (t >= t_far) { break; }
+    let p  = ro + rd * t;
+    let tc = clamp(vec3<i32>(floor(p * scale)), vec3<i32>(0), vec3<i32>(ci_max));
+    let occ = textureLoad(vol_t, tc, 0).w;
+    if (occ > 0.05) {
+      // For Spark/Seed (act < 2.5), step 1 voxel outward onto the surface; for Carve (act >= 2.5), step slightly inward!
+      let shift = select(1.2, -1.2, act < 2.5);
+      return clamp(p + rd * shift, vec3<f32>(1.5), vec3<f32>(gn - 1.5));
+    }
+    t = t + step_s;
+  }
+  return clamp(focal, vec3<f32>(2.0), vec3<f32>(gn - 2.0));
+}
+")
+
+  ;; Indirect 8^3 Brick Seeder:
+  ;;   Mode 0: 1-Voxel Center Spark at (N/2, N/2, N/2)
+  ;;   Mode 1: 1-Voxel Corner Spark at (N/8, N/8, N/8) — ideal for anchored FCC Sierpinski Tetrix!
+  ;;   Mode 2: Symmetric 3x3x3 / Octahedral Crystal Seed
+  ;;   Mode 3: Seeded Noise Sphere (for Gray-Scott, MNCA, Excitable Scroll Waves, Amoeba)
+  ;;   Mode 4: Twisted 3D Torus Ring (for Belousov-Zhabotinsky Scroll Rings & Coral)
+  ;;   Mode 5: Empty Sterile Canvas
+  (defn init-wgsl []
+    (String.concat &[
+      @header
+      @"
+@group(0) @binding(0) var<uniform> u: SimParams;
+@group(0) @binding(1) var<storage, read_write> state_out: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> nav_in: array<u32>;
+
+@compute @workgroup_size(8, 8, 4)
+fn cs_main(
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(workgroup_id)        wid: vec3<u32>
+) {
+  let gn        = u.u0.x;
+  let gn_u      = u32(gn);
+  let gn_i      = i32(gn_u);
+  let pt_dim    = gn_u >> 3u;
+  let mb        = u32(u.u10.x);
+  let ping      = u32(u.u10.z);
+  let seed_mode = u.u1.x;
+  let seed_rad  = max(1.5, u.u1.y);
+  let seed_dens = clamp(u.u1.z, 0.02, 1.0);
+
+  let b_pk = nav_in[nav_act_off(mb, ping) + wid.x];
+  let bc   = unpack_bcoord(b_pk);
+  let slot = nav_in[nav_pt_off(mb) + pt_flat(bc.x, bc.y, bc.z, pt_dim)];
+  if (slot >= mb) { return; }
+
+  let half_i   = gn_i / 2;
+  let corner_i = max(4, gn_i / 8);
+  let ctr_f    = vec3<f32>(f32(half_i) + 0.5);
+
+  for (var z_half = 0u; z_half < 2u; z_half = z_half + 1u) {
+    let lz  = lid.z + z_half * 4u;
+    let vid = brick_vox_idx(slot, lid.x, lid.y, lz);
+    let gx  = i32(bc.x * 8u + lid.x);
+    let gy  = i32(bc.y * 8u + lid.y);
+    let gz  = i32(bc.z * 8u + lz);
+    let pf  = vec3<f32>(f32(gx) + 0.5, f32(gy) + 0.5, f32(gz) + 0.5);
+
+    var out_v = vec4<f32>(0.0);
+
+    if (seed_mode < 0.5) {
+      // Mode 0: Exact 1-Voxel Center Spark
+      if (gx == half_i && gy == half_i && gz == half_i) {
+        out_v = vec4<f32>(0.30, 0.95, 1.00, 1.0);
+      }
+    } else if (seed_mode < 1.5) {
+      // Mode 1: Exact 1-Voxel Corner Spark at (N/8, N/8, N/8)
+      if (gx == corner_i && gy == corner_i && gz == corner_i) {
+        out_v = vec4<f32>(0.30, 0.95, 1.00, 1.0);
+      }
+    } else if (seed_mode < 2.5) {
+      // Mode 2: Symmetric 3x3x3 Crystal Seed Cluster (48-fold octahedral symmetry!)
+      let dx = abs(gx - half_i);
+      let dy = abs(gy - half_i);
+      let dz = abs(gz - half_i);
+      let r_i = max(1, i32(min(seed_rad * 0.35, 3.0)));
+      if (dx <= r_i && dy <= r_i && dz <= r_i && (dx + dy + dz) <= r_i * 2) {
+        let tint = spectral_tint(f32(dx + dy + dz) * 0.18);
+        out_v = vec4<f32>(tint, 1.0);
+      }
+    } else if (seed_mode < 3.5) {
+      // Mode 3: Seeded Noise Sphere (also sets .xy=(0.5, 0.85) for reaction-diffusion & .w=1.0 for discrete!)
+      let d = length(pf - ctr_f);
+      if (d <= seed_rad) {
+        let h = pcg_hash(u32(gx * 73856093) ^ u32(gy * 19349663) ^ u32(gz * 83492791) ^ 0x9E3779B9u);
+        let r = rand01(h);
+        if (r < seed_dens) {
+          let ph   = rand01(h + 17u);
+          let col  = spectral_tint(ph);
+          out_v    = vec4<f32>(max(0.45, col.x), max(0.75, col.y), col.z, 1.0);
+        }
+      }
+    } else if (seed_mode < 4.5) {
+      // Mode 4: Twisted 3D Torus Ring + Phase Gradient (instant 3D Scroll Rings & Coral Loops!)
+      let rel   = pf - ctr_f;
+      let r_maj = max(5.0, seed_rad * 1.45);
+      let r_min = max(2.2, seed_rad * 0.36);
+      let q_tor = vec2<f32>(length(rel.xz) - r_maj, rel.y);
+      let d_tor = length(q_tor) - r_min;
+      if (d_tor <= 0.0) {
+        let ang = atan2(q_tor.y, q_tor.x) + atan2(rel.z, rel.x);
+        let u_ex = clamp(0.5 + 0.5 * cos(ang), 0.0, 1.0);
+        let v_rec = clamp(0.5 + 0.5 * sin(ang), 0.0, 1.0);
+        if (u_ex > 0.35) {
+          out_v = vec4<f32>(u_ex, v_rec * 0.75, 0.85 * (1.0 - v_rec), 1.0);
+        }
+      }
+    }
+
+    state_out[vid] = out_v;
+  }
+}
+"]))
+
+  ;; Live 3D Ray-Snapped Interactive Brush:
+  ;;   act == 1: Inject 1-Voxel Precision Spark
+  ;;   act == 2: Inject Seed Sphere of radius brush_rad
+  ;;   act == 3: Carve / Bite Spherical Cavity of radius brush_rad
+  (defn poke-wgsl []
+    (String.concat &[
+      @header
+      @"
+@group(0) @binding(0) var<uniform> u: SimParams;
+@group(0) @binding(1) var<storage, read_write> state_rw: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> nav_in: array<u32>;
+@group(0) @binding(3) var vol_tex: texture_3d<f32>;
+
+@compute @workgroup_size(8, 8, 4)
+fn cs_main(
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(workgroup_id)        wid: vec3<u32>
+) {
+  let act = u.u7.w;
+  if (act < 0.5) { return; }
+
+  let gn     = u.u0.x;
+  let gn_u   = u32(gn);
+  let pt_dim = gn_u >> 3u;
+  let mb     = u32(u.u10.x);
+  let c_dim  = u32(u.u10.y);
+  let ping   = u32(u.u10.z);
+  let wall_m = u.u1.w;
+  let b_rad  = max(1.2, u.u9.w);
+
+  let b_pk = nav_in[nav_act_off(mb, ping) + wid.x];
+  let bc   = unpack_bcoord(b_pk);
+  let slot = nav_in[nav_pt_off(mb) + pt_flat(bc.x, bc.y, bc.z, pt_dim)];
+  if (slot >= mb) { return; }
+
+  let hit_p  = find_ray_target_coarse(vol_tex, u.u4.xyz, u.u7.xyz, gn, c_dim, act);
+  let hit_ix = clamp(i32(floor(hit_p.x)), 1, i32(gn_u) - 2);
+  let hit_iy = clamp(i32(floor(hit_p.y)), 1, i32(gn_u) - 2);
+  let hit_iz = clamp(i32(floor(hit_p.z)), 1, i32(gn_u) - 2);
+
+  for (var z_half = 0u; z_half < 2u; z_half = z_half + 1u) {
+    let lz  = lid.z + z_half * 4u;
+    let vid = brick_vox_idx(slot, lid.x, lid.y, lz);
+    let gx  = i32(bc.x * 8u + lid.x);
+    let gy  = i32(bc.y * 8u + lid.y);
+    let gz  = i32(bc.z * 8u + lz);
+    let pf  = vec3<f32>(f32(gx) + 0.5, f32(gy) + 0.5, f32(gz) + 0.5);
+
+    var dv = pf - hit_p;
+    if (wall_m < 0.5) {
+      dv = dv - gn * round(dv / gn);
+    }
+    let dist = length(dv);
+
+    if (act < 1.5) {
+      if (gx == hit_ix && gy == hit_iy && gz == hit_iz) {
+        state_rw[vid] = vec4<f32>(0.35, 0.96, 1.00, 1.0);
+      }
+    } else if (act < 2.5) {
+      if (dist <= b_rad) {
+        let h = pcg_hash(u32(gx * 73856093) ^ u32(gy * 19349663) ^ u32(gz * 83492791) ^ u32(u.u0.w * 97.0));
+        if (rand01(h) < 0.65 || dist <= 1.5) {
+          let col = spectral_tint(fract(u.u6.w * 0.15 + dist * 0.08));
+          state_rw[vid] = vec4<f32>(max(0.50, col.x), max(0.80, col.y), col.z, 1.0);
+        }
+      }
+    } else {
+      if (dist <= b_rad * 1.25) {
+        state_rw[vid] = vec4<f32>(0.0);
+      }
+    }
+  }
+}
+"]))
+)

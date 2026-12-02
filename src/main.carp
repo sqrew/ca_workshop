@@ -1,0 +1,189 @@
+;; =============================================================================
+;; ca_workshop / src/main.carp
+;; Universal 3D Sparse-Brick Cellular Automata & Morphogenesis Workshop
+;;   - 64^3 .. 1024^3 Sparse 8^3 Brick Pool + 10^3 Guttered 320^3 Brick Atlas
+;;   - Live WGSL Rule JIT (`fn step_cell(ctx: CellCtx) -> vec4<f32>`)
+;;   - Dual-Mode 3-Tier Amanatides-Woo Shaded Voxel Cubes + Volumetric Cloud
+;; =============================================================================
+
+(load "GLFW.carp")
+(load "WGPURender.carp")
+(relative-include "ca_wgpu.h")
+(load "camera.carp")
+(load "shaders.carp")
+
+(register-type GLFWwindow)
+(register-type CAGPU)
+
+(deftemplate glfw-win->void (Fn [(Ptr GLFWwindow)] (Ptr ()))
+  "void* $NAME(GLFWwindow* w)"
+  "$DECL { return (void*)w; }")
+
+(deftemplate ref->ptr (Fn [(Ref a)] (Ptr a))
+  "void* $NAME(void* r)"
+  "$DECL { return r; }")
+
+(register ca-install-callbacks (Fn [(Ptr GLFWwindow)] ())  "ca_install_callbacks")
+(register ca-consume-scroll    (Fn [] Float)               "ca_consume_scroll")
+(register ca-ui-mouse-over     (Fn [] Int)                 "ca_ui_mouse_over")
+(register ca-ui-auto-spin      (Fn [] Int)                 "ca_ui_auto_spin")
+(register ca-consume-recenter  (Fn [] Int)                 "ca_consume_recenter")
+(register ca-mod-shift         (Fn [(Ptr GLFWwindow)] Int) "ca_mod_shift")
+(register ca-mod-alt           (Fn [(Ptr GLFWwindow)] Int) "ca_mod_alt")
+(register ca-set-shader        (Fn [Int (Ptr CChar)] ())   "ca_set_shader")
+(register ca-create-context    (Fn [] (Ptr WGPUContext))   "ca_create_context")
+(register ca-gpu-grid-n        (Fn [(Ptr CAGPU)] Float)    "ca_gpu_grid_n")
+(register ca-gpu-create        (Fn [(Ptr WGPUContext) (Ptr CChar)] (Ptr CAGPU)) "ca_gpu_create_from_table")
+
+(register ca-gpu-frame
+  (Fn [(Ptr CAGPU) (Ptr WGPURenderSurface)
+       Float Float Float
+       Float Float Float
+       Float Float Float
+       Float Float Float
+       Float Float Float Float
+       Float]
+      ())
+  "ca_gpu_frame")
+
+(deftype AppState [
+  ctx        (Ptr WGPUContext)
+  win        (Ptr GLFWwindow)
+  surf       (Ptr WGPURenderSurface)
+  gpu        (Ptr CAGPU)
+  cam        OrbitCam
+  width      Int
+  height     Int
+  start-time Double
+  prev-time  Double
+  fps-ema    Float
+])
+
+(deftemplate alloc-app-state (Fn [AppState] (Ptr AppState))
+  "AppState* $NAME(AppState s)"
+  "$DECL { AppState* p = (AppState*)malloc(sizeof(AppState)); *p = s; return p; }")
+
+(deftemplate run-app-loop (Fn [(Ptr AppState)] ())
+  "void $NAME(AppState* st)"
+  "$DECL {
+      extern void app_MINUS_tick(AppState*);
+  #ifdef __EMSCRIPTEN__
+      emscripten_set_main_loop_arg((em_arg_callback_func)app_MINUS_tick, st, 0, 1);
+  #else
+      while (!glfwWindowShouldClose(st->win)) {
+          app_MINUS_tick(st);
+      }
+  #endif
+  }")
+
+(defn app-tick [st]
+  (let [win    @(AppState.win st)
+        ctx    @(AppState.ctx st)
+        surf   @(AppState.surf st)
+        gpu    @(AppState.gpu st)
+        cam    (AppState.cam st)
+        now    (GLFW.get-time)
+        raw-dt (Double.clamp 0.0005 0.05 (- now @(AppState.prev-time st)))
+        fdt    (Double.to-float raw-dt)
+        fps    (+ (* 0.92f @(AppState.fps-ema st)) (* 0.08f (/ 1.0f fdt)))
+        t-sec  (Double.to-float (- now @(AppState.start-time st)))
+        fb-w   0
+        fb-h   0
+        mx     0.0
+        my     0.0]
+    (do
+      (AppState.set-prev-time! st now)
+      (AppState.set-fps-ema! st fps)
+      (GLFW.poll-events)
+
+      (GLFW.get-framebuffer-size win (ref->ptr &fb-w) (ref->ptr &fb-h))
+      (when (and (> fb-w 16) (and (> fb-h 16)
+                 (or (/= fb-w @(AppState.width st)) (/= fb-h @(AppState.height st)))))
+        (do
+          (WGPURender.resize-surface surf ctx fb-w fb-h)
+          (AppState.set-width! st fb-w)
+          (AppState.set-height! st fb-h)))
+
+      (GLFW.get-cursor-pos win (ref->ptr &mx) (ref->ptr &my))
+      (let [w          @(AppState.width st)
+            h          @(AppState.height st)
+            ui-over    (ca-ui-mouse-over)
+            lmb        (and (= ui-over 0) (= (GLFW.get-mouse-button win 0) GLFW.PRESS))
+            rmb        (and (= ui-over 0) (= (GLFW.get-mouse-button win 1) GLFW.PRESS))
+            mmb        (and (= ui-over 0) (= (GLFW.get-mouse-button win 2) GLFW.PRESS))
+            shift-down (/= (ca-mod-shift win) 0)
+            alt-down   (/= (ca-mod-alt win) 0)
+            auto-spin  (ca-ui-auto-spin)
+            recenter   (ca-consume-recenter)
+            wheel      (ca-consume-scroll)
+            cur-gn     (ca-gpu-grid-n gpu)
+            aspect     (/ (Float.from-int (Int.max 1 w)) (Float.from-int (Int.max 1 h)))]
+        (do
+          (OrbitCam.update! cam cur-gn mx my lmb rmb mmb shift-down alt-down auto-spin recenter wheel fdt w h)
+          (ca-gpu-frame
+            gpu surf
+            @(OrbitCam.px cam) @(OrbitCam.py cam) @(OrbitCam.pz cam)
+            @(OrbitCam.fx cam) @(OrbitCam.fy cam) @(OrbitCam.fz cam)
+            @(OrbitCam.rx cam) @(OrbitCam.ry cam) @(OrbitCam.rz cam)
+            aspect t-sec fdt
+            @(OrbitCam.poke-x cam) @(OrbitCam.poke-y cam) @(OrbitCam.poke-z cam) @(OrbitCam.poke-act cam)
+            fps))))))
+
+(defn main []
+  (let [init-w   1280
+        init-h   720
+        s-ninit  (ShadersBricks.nav-init-wgsl)
+        s-sscan  (ShadersBricks.seed-scan-wgsl)
+        s-nprep  (ShadersBricks.nav-prep-wgsl)
+        s-init   (ShadersCommon.init-wgsl)
+        s-poke   (ShadersCommon.poke-wgsl)
+        s-step   (ShadersCA.step-default-wgsl)
+        s-spre   (ShadersCA.step-prefix-wgsl)
+        s-ssuf   (ShadersCA.step-suffix-wgsl)
+        s-patlas (ShadersBricks.pack-atlas-wgsl)
+        s-mdown  (ShadersBricks.mip-down-wgsl)
+        s-bgc    (ShadersBricks.brick-gc-wgsl)
+        s-bdil   (ShadersBricks.brick-dilate-wgsl)
+        s-bmop   (ShadersBricks.bm-op-wgsl)
+        s-rm     (ShadersRender.raymarch-wgsl)]
+    (do
+      (ca-set-shader 0  (String.cstr &s-ninit))
+      (ca-set-shader 1  (String.cstr &s-sscan))
+      (ca-set-shader 2  (String.cstr &s-nprep))
+      (ca-set-shader 3  (String.cstr &s-init))
+      (ca-set-shader 4  (String.cstr &s-poke))
+      (ca-set-shader 5  (String.cstr &s-step))
+      (ca-set-shader 6  (String.cstr &s-spre))
+      (ca-set-shader 7  (String.cstr &s-ssuf))
+      (ca-set-shader 8  (String.cstr &s-patlas))
+      (ca-set-shader 9  (String.cstr &s-mdown))
+      (ca-set-shader 10 (String.cstr &s-bgc))
+      (ca-set-shader 11 (String.cstr &s-bdil))
+      (ca-set-shader 12 (String.cstr &s-bmop))
+      (ca-set-shader 13 (String.cstr &s-rm))
+
+      (let [ctx (ca-create-context)]
+        (if (null? ctx)
+          (do (println* "WebGPU context failed") -1)
+          (if (= (GLFW.init) GLFW.FALSE)
+            (do (println* "GLFW init failed") -1)
+            (do
+              (GLFW.window-hint GLFW.CLIENT_API GLFW.NO_API)
+              (let [win (GLFW.create-window init-w init-h (cstr "ca_workshop — 3D Sparse-Brick CA & Morphogenesis Synth") NULL NULL)]
+                (if (null? win)
+                  (do (println* "GLFW window failed") -1)
+                  (match (WGPURender.create-surface ctx (glfw-win->void win) init-w init-h)
+                    (Result.Error se)
+                      (do (println* "WebGPU surface failed: " &se) -1)
+                    (Result.Success surf)
+                      (let [fmt-str (WGPURender.surface-format surf)
+                            gpu     (ca-gpu-create ctx (String.cstr &fmt-str))]
+                        (if (null? gpu)
+                          (do (println* "ca_workshop GPU init failed") -1)
+                          (let [t0     (GLFW.get-time)
+                                app    (AppState.init ctx win surf gpu (OrbitCam.make) init-w init-h t0 t0 120.0f)
+                                st-ptr (alloc-app-state app)]
+                            (do
+                              (ca-install-callbacks win)
+                              (run-app-loop st-ptr)
+                              0))))))))))))))

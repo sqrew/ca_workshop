@@ -1,0 +1,330 @@
+;; =============================================================================
+;; ca_workshop / src/shaders_ca.carp
+;; Indirect 8^3 Sparse-Brick Universal 3D CA & PDE Rule Engine:
+;;   - 10x10x10 Cooperative Shared-Memory Halo (16,108 B <= 16 KiB baseline LDS!)
+;;   - Zero-latency smem neighbor helpers: nb, alive, firing, count_vn,
+;;     count_moore, count_firing_moore, count_tetra_fcc, count_tetra_sym,
+;;     count_edges, count_corners, laplacian19, plus multi-scale shell_avg!
+;;   - Live WGSL JIT `fn step_cell(ctx: CellCtx) -> vec4<f32>`
+;; =============================================================================
+
+(defmodule ShadersCA
+
+  (def step-bindings-and-sdk
+    "
+@group(0) @binding(0) var<uniform> u: SimParams;
+@group(0) @binding(1) var<storage, read> state_in: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> state_out: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> nav_in: array<u32>;
+@group(0) @binding(4) var vol_tex: texture_3d<f32>;
+@group(0) @binding(5) var vol_samp: sampler;
+@group(0) @binding(6) var atlas_tex: texture_3d<f32>;
+@group(0) @binding(7) var atlas_samp: sampler;
+@group(0) @binding(8) var page_tex: texture_3d<u32>;
+
+var<workgroup> wg_slots: array<u32, 27>;
+var<workgroup> smem_s:   array<vec4<f32>, 1000>;
+
+struct CellCtx {
+  me:       vec4<f32>, // current voxel (r, g, b, w=state/density)
+  coord:    vec3<i32>, // integer voxel coordinate in [0 .. grid_n-1]^3
+  uvw:      vec3<f32>, // normalized [0 .. 1]^3 position
+  centered: vec3<f32>, // normalized [-1 .. +1]^3 position from center
+  step:     u32,       // exact discrete generation counter (0, 1, 2, ...)
+  grid_n:   f32,       // arena resolution (64 .. 1024)
+  dt:       f32,       // time-step scalar
+  time:     f32,       // wall time seconds
+  p:        vec4<f32>, // 4 live @param UI sliders (x, y, z, w)
+  sx:       i32,       // internal 10^3 shared-memory index (1..8)
+  sy:       i32,
+  sz:       i32,
+};
+
+// Direct 1-cycle shared-memory read of any neighbor in [-1..+1]^3
+fn nb(ctx: CellCtx, dx: i32, dy: i32, dz: i32) -> vec4<f32> {
+  let ux = u32(clamp(ctx.sx + dx, 0, 9));
+  let uy = u32(clamp(ctx.sy + dy, 0, 9));
+  let uz = u32(clamp(ctx.sz + dz, 0, 9));
+  return smem_s[(uz * 10u + uy) * 10u + ux];
+}
+
+// Binary alive check (w >= 0.5)
+fn alive(ctx: CellCtx, dx: i32, dy: i32, dz: i32) -> u32 {
+  return select(0u, 1u, nb(ctx, dx, dy, dz).w >= 0.5);
+}
+
+// Firing state check for 3D Generations rules (state 1.0 = firing, >1.5 = refractory tail)
+fn firing(ctx: CellCtx, dx: i32, dy: i32, dz: i32) -> u32 {
+  let w = nb(ctx, dx, dy, dz).w;
+  return select(0u, 1u, w >= 0.5 && w < 1.5);
+}
+
+// 4-Term Anchored FCC Regular Tetrahedron {(0,0,0), (-1,-1,0), (-1,0,-1), (0,-1,-1)}
+// All 6 edges have identical length sqrt(2) -> exact Platonic 3D Sierpinski Tetrahedron!
+fn count_tetra_fcc(ctx: CellCtx) -> u32 {
+  return alive(ctx,  0,  0,  0)
+       + alive(ctx, -1, -1,  0)
+       + alive(ctx, -1,  0, -1)
+       + alive(ctx,  0, -1, -1);
+}
+
+// 4 Alternating Cube Corners {(+1,+1,+1), (+1,-1,-1), (-1,+1,-1), (-1,-1,+1)}
+fn count_tetra_sym(ctx: CellCtx) -> u32 {
+  return alive(ctx,  1,  1,  1)
+       + alive(ctx,  1, -1, -1)
+       + alive(ctx, -1,  1, -1)
+       + alive(ctx, -1, -1,  1);
+}
+
+// 6-Neighbor Von Neumann (face-sharing) alive count
+fn count_vn(ctx: CellCtx) -> u32 {
+  return alive(ctx,  1, 0, 0) + alive(ctx, -1, 0, 0)
+       + alive(ctx, 0,  1, 0) + alive(ctx, 0, -1, 0)
+       + alive(ctx, 0, 0,  1) + alive(ctx, 0, 0, -1);
+}
+
+// 6-Neighbor Von Neumann firing count (state == 1)
+fn count_firing_vn(ctx: CellCtx) -> u32 {
+  return firing(ctx,  1, 0, 0) + firing(ctx, -1, 0, 0)
+       + firing(ctx, 0,  1, 0) + firing(ctx, 0, -1, 0)
+       + firing(ctx, 0, 0,  1) + firing(ctx, 0, 0, -1);
+}
+
+// 12 Edge-diagonal neighbors alive count
+fn count_edges(ctx: CellCtx) -> u32 {
+  return alive(ctx,  1,  1, 0) + alive(ctx,  1, -1, 0) + alive(ctx, -1,  1, 0) + alive(ctx, -1, -1, 0)
+       + alive(ctx,  1, 0,  1) + alive(ctx,  1, 0, -1) + alive(ctx, -1, 0,  1) + alive(ctx, -1, 0, -1)
+       + alive(ctx, 0,  1,  1) + alive(ctx, 0,  1, -1) + alive(ctx, 0, -1,  1) + alive(ctx, 0, -1, -1);
+}
+
+// 8 Cube-corner neighbors alive count
+fn count_corners(ctx: CellCtx) -> u32 {
+  return alive(ctx,  1,  1,  1) + alive(ctx,  1,  1, -1) + alive(ctx,  1, -1,  1) + alive(ctx,  1, -1, -1)
+       + alive(ctx, -1,  1,  1) + alive(ctx, -1,  1, -1) + alive(ctx, -1, -1,  1) + alive(ctx, -1, -1, -1);
+}
+
+// Full 26-Neighbor Moore alive count
+fn count_moore(ctx: CellCtx) -> u32 {
+  var sum = 0u;
+  for (var dz = -1; dz <= 1; dz = dz + 1) {
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+      for (var dx = -1; dx <= 1; dx = dx + 1) {
+        if (dx != 0 || dy != 0 || dz != 0) {
+          sum = sum + alive(ctx, dx, dy, dz);
+        }
+      }
+    }
+  }
+  return sum;
+}
+
+// Full 26-Neighbor Moore firing count (for 3D Generations: Pyroclastic, 445, Amoeba, Builder)
+fn count_firing_moore(ctx: CellCtx) -> u32 {
+  var sum = 0u;
+  for (var dz = -1; dz <= 1; dz = dz + 1) {
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+      for (var dx = -1; dx <= 1; dx = dx + 1) {
+        if (dx != 0 || dy != 0 || dz != 0) {
+          sum = sum + firing(ctx, dx, dy, dz);
+        }
+      }
+    }
+  }
+  return sum;
+}
+
+// O(h^4) 19-Point Isotropic 3D Laplacian across all 4 rgba channels (for Gray-Scott, BZ, Turing, Cahn-Hilliard)
+fn laplacian19(ctx: CellCtx) -> vec4<f32> {
+  let c = ctx.me;
+  let faces = nb(ctx, 1,0,0) + nb(ctx,-1,0,0) + nb(ctx,0, 1,0) + nb(ctx,0,-1,0) + nb(ctx,0,0, 1) + nb(ctx,0,0,-1);
+  let edges = nb(ctx, 1, 1,0) + nb(ctx, 1,-1,0) + nb(ctx,-1, 1,0) + nb(ctx,-1,-1,0)
+            + nb(ctx, 1,0, 1) + nb(ctx, 1,0,-1) + nb(ctx,-1,0, 1) + nb(ctx,-1,0,-1)
+            + nb(ctx,0, 1, 1) + nb(ctx,0, 1,-1) + nb(ctx,0,-1, 1) + nb(ctx,0,-1,-1);
+  return (2.0 * faces + edges - 24.0 * c) * (1.0 / 6.0);
+}
+
+// 12-Vertex Icosahedral Shell Average at arbitrary radius (samples 320^3 Atlas + 128^3 Mips in O(1)!)
+fn shell_avg(ctx: CellCtx, radius_vox: f32) -> vec4<f32> {
+  let r_uv  = max(1.0, radius_vox) / ctx.grid_n;
+  let lod   = clamp(log2(max(0.5, radius_vox * 0.32)), 0.0, 4.5);
+  let mb    = u32(u.u10.x);
+  let wm    = u.u1.w;
+  let a     = 0.5257311 * r_uv;
+  let b     = 0.8506508 * r_uv;
+  let c0    = sample_world_lod(vol_tex, atlas_tex, page_tex, vol_samp, atlas_samp, ctx.uvw + vec3<f32>( 0.0,  a,  b), ctx.grid_n, mb, wm, lod);
+  let c1    = sample_world_lod(vol_tex, atlas_tex, page_tex, vol_samp, atlas_samp, ctx.uvw + vec3<f32>( 0.0,  a, -b), ctx.grid_n, mb, wm, lod);
+  let c2    = sample_world_lod(vol_tex, atlas_tex, page_tex, vol_samp, atlas_samp, ctx.uvw + vec3<f32>( 0.0, -a,  b), ctx.grid_n, mb, wm, lod);
+  let c3    = sample_world_lod(vol_tex, atlas_tex, page_tex, vol_samp, atlas_samp, ctx.uvw + vec3<f32>( 0.0, -a, -b), ctx.grid_n, mb, wm, lod);
+  let c4    = sample_world_lod(vol_tex, atlas_tex, page_tex, vol_samp, atlas_samp, ctx.uvw + vec3<f32>(  b, 0.0,  a), ctx.grid_n, mb, wm, lod);
+  let c5    = sample_world_lod(vol_tex, atlas_tex, page_tex, vol_samp, atlas_samp, ctx.uvw + vec3<f32>(  b, 0.0, -a), ctx.grid_n, mb, wm, lod);
+  let c6    = sample_world_lod(vol_tex, atlas_tex, page_tex, vol_samp, atlas_samp, ctx.uvw + vec3<f32>( -b, 0.0,  a), ctx.grid_n, mb, wm, lod);
+  let c7    = sample_world_lod(vol_tex, atlas_tex, page_tex, vol_samp, atlas_samp, ctx.uvw + vec3<f32>( -b, 0.0, -a), ctx.grid_n, mb, wm, lod);
+  let c8    = sample_world_lod(vol_tex, atlas_tex, page_tex, vol_samp, atlas_samp, ctx.uvw + vec3<f32>(  a,  b, 0.0), ctx.grid_n, mb, wm, lod);
+  let c9    = sample_world_lod(vol_tex, atlas_tex, page_tex, vol_samp, atlas_samp, ctx.uvw + vec3<f32>(  a, -b, 0.0), ctx.grid_n, mb, wm, lod);
+  let c10   = sample_world_lod(vol_tex, atlas_tex, page_tex, vol_samp, atlas_samp, ctx.uvw + vec3<f32>( -a,  b, 0.0), ctx.grid_n, mb, wm, lod);
+  let c11   = sample_world_lod(vol_tex, atlas_tex, page_tex, vol_samp, atlas_samp, ctx.uvw + vec3<f32>( -a, -b, 0.0), ctx.grid_n, mb, wm, lod);
+  return (c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11) * (1.0 / 12.0);
+}
+
+fn coord_prism(ctx: CellCtx) -> vec3<f32> {
+  return spectral_tint(fract(ctx.uvw.x * 0.65 + ctx.uvw.y * 0.45 + ctx.uvw.z * 0.55));
+}
+")
+
+  ;; State encoding for default 3D Sierpinski Tetrahedron:
+  ;;   w == 0.0 : empty vacuum
+  ;;   w == 1.0 : crystallized Mersenne (2^k - 1) fractal cathedral (full .rgb rainbow)
+  ;;   w == 2.0 : live F_2 parity wavefront racing through the crystal
+  (def clean-default-sierpinski-rule
+    "
+fn step_cell(ctx: CellCtx) -> vec4<f32> {
+  // Exact Platonic 3D Sierpinski Tetrahedron (FCC Simplex Parity over F_2)!
+  //   w >= 1.5 : live F_2 parity wavefront
+  //   w == 1.0 : crystallized Mersenne (2^k - 1) fractal cathedral
+  let w0 = select(0u, 1u, nb(ctx,  0,  0,  0).w >= 1.5 || (ctx.step == 0u && nb(ctx,  0,  0,  0).w >= 0.5));
+  let w1 = select(0u, 1u, nb(ctx, -1, -1,  0).w >= 1.5 || (ctx.step == 0u && nb(ctx, -1, -1,  0).w >= 0.5));
+  let w2 = select(0u, 1u, nb(ctx, -1,  0, -1).w >= 1.5 || (ctx.step == 0u && nb(ctx, -1,  0, -1).w >= 0.5));
+  let w3 = select(0u, 1u, nb(ctx,  0, -1, -1).w >= 1.5 || (ctx.step == 0u && nb(ctx,  0, -1, -1).w >= 0.5));
+  let parity_on = ((w0 + w1 + w2 + w3) & 1u) == 1u;
+
+  let next_step   = ctx.step + 1u;
+  let is_mersenne = ((next_step + 1u) & next_step) == 0u;
+  let latch_on    = ctx.p.x >= 0.5;
+  let was_cryst   = latch_on && (ctx.me.w >= 0.5);
+  let now_cryst   = was_cryst || (latch_on && is_mersenne && parity_on);
+
+  if (!parity_on && !now_cryst) {
+    return vec4<f32>(0.0);
+  }
+
+  let prism = spectral_tint(fract((ctx.uvw.x * 0.9 + ctx.uvw.y * 0.7 + ctx.uvw.z * 1.1) * ctx.p.z));
+  let wave_col = mix(prism, vec3<f32>(0.55, 0.98, 1.00), 0.55);
+  let rgb   = select(prism * ctx.p.y, wave_col, parity_on);
+  let w_out = select(1.0, 2.0, parity_on);
+  return vec4<f32>(rgb, w_out);
+}
+")
+
+  (def step-suffix-body
+    "
+fn sanitize_state(v: vec4<f32>) -> vec4<f32> {
+  var r = vec4<f32>(0.0);
+  if (v.x == v.x && abs(v.x) < 1e6) { r.x = clamp(v.x, -64.0, 64.0); }
+  if (v.y == v.y && abs(v.y) < 1e6) { r.y = clamp(v.y, -64.0, 64.0); }
+  if (v.z == v.z && abs(v.z) < 1e6) { r.z = clamp(v.z, -64.0, 64.0); }
+  if (v.w == v.w && abs(v.w) < 1e6) { r.w = clamp(v.w,   0.0, 64.0); }
+  return r;
+}
+
+@compute @workgroup_size(8, 8, 4)
+fn cs_main(
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(workgroup_id)        wid: vec3<u32>
+) {
+  // Keep all 9 bind-group entries statically reachable under WebGPU auto-layout
+  if (u.u0.x < -1.0) {
+    let keep = sample_world_lod(vol_tex, atlas_tex, page_tex, vol_samp, atlas_samp, vec3<f32>(0.5), 64.0, 1u, 0.0, 0.0);
+    state_out[0] = state_in[0] + keep + vec4<f32>(f32(nav_in[0]));
+    return;
+  }
+
+  let grid_n    = u.u0.x;
+  let gn_u      = u32(grid_n);
+  let gn_i      = i32(gn_u);
+  let inv_gn    = 1.0 / grid_n;
+  let pt_dim    = gn_u >> 3u;
+  let pt_i      = i32(pt_dim);
+  let mb        = u32(u.u10.x);
+  let ping      = u32(u.u10.z);
+  let wall_mode = u.u1.w;
+  let cur_step  = nav_in[12];
+  let tid       = (lid.z << 6u) | (lid.y << 3u) | lid.x;
+
+  let b_pk = nav_in[nav_act_off(mb, ping) + wid.x];
+  let bc   = unpack_bcoord(b_pk);
+  let pt_o = nav_pt_off(mb);
+
+  if (tid < 27u) {
+    let dz  = i32(tid / 9u) - 1;
+    let rem = tid % 9u;
+    let dy  = i32(rem / 3u) - 1;
+    let dx  = i32(rem % 3u) - 1;
+    let nbx = i32(bc.x) + dx;
+    let nby = i32(bc.y) + dy;
+    let nbz = i32(bc.z) + dz;
+    if (wall_mode > 0.5 && (nbx < 0 || nbx >= pt_i || nby < 0 || nby >= pt_i || nbz < 0 || nbz >= pt_i)) {
+      wg_slots[tid] = EMPTY_BRICK;
+    } else {
+      wg_slots[tid] = nav_in[pt_o + pt_flat(wrap_n(nbx, pt_i), wrap_n(nby, pt_i), wrap_n(nbz, pt_i), pt_dim)];
+    }
+  }
+  workgroupBarrier();
+
+  // Cooperatively populate 10x10x10 state halo (16,000 B shared memory)
+  for (var idx = tid; idx < 1000u; idx = idx + 256u) {
+    let sx  = idx % 10u;
+    let tmp = idx / 10u;
+    let sy  = tmp % 10u;
+    let sz  = tmp / 10u;
+    let ox  = select(select(0, -1, sx == 0u), 1, sx == 9u);
+    let oy  = select(select(0, -1, sy == 0u), 1, sy == 9u);
+    let oz  = select(select(0, -1, sz == 0u), 1, sz == 9u);
+    let ns  = wg_slots[nb27_idx(ox, oy, oz)];
+    var sv  = vec4<f32>(0.0);
+    if (ns < mb) {
+      let lx = u32((i32(sx) - 1 + 8) & 7);
+      let ly = u32((i32(sy) - 1 + 8) & 7);
+      let lz = u32((i32(sz) - 1 + 8) & 7);
+      sv = state_in[brick_vox_idx(ns, lx, ly, lz)];
+    }
+    smem_s[idx] = sv;
+  }
+  workgroupBarrier();
+
+  let my_slot = wg_slots[13];
+  if (my_slot >= mb) { return; }
+
+  let sx_c = i32(lid.x) + 1;
+  let sy_c = i32(lid.y) + 1;
+
+  for (var z_half = 0u; z_half < 2u; z_half = z_half + 1u) {
+    let lz   = lid.z + z_half * 4u;
+    let sz_c = i32(lz) + 1;
+    let vid  = brick_vox_idx(my_slot, lid.x, lid.y, lz);
+    let gid  = vec3<i32>(bc * 8u + vec3<u32>(lid.x, lid.y, lz));
+
+    if (wall_mode > 0.5 && (gid.x <= 0 || gid.x >= gn_i - 1 || gid.y <= 0 || gid.y >= gn_i - 1 || gid.z <= 0 || gid.z >= gn_i - 1)) {
+      state_out[vid] = vec4<f32>(0.0);
+      continue;
+    }
+
+    let uvw = (vec3<f32>(gid) + vec3<f32>(0.5)) * inv_gn;
+    var ctx: CellCtx;
+    ctx.me       = smem_s[smem10_idx(u32(sx_c), u32(sy_c), u32(sz_c))];
+    ctx.coord    = gid;
+    ctx.uvw      = uvw;
+    ctx.centered = uvw * 2.0 - vec3<f32>(1.0);
+    ctx.step     = cur_step;
+    ctx.grid_n   = grid_n;
+    ctx.dt       = u.u0.y;
+    ctx.time     = u.u6.w;
+    ctx.p        = u.u8;
+    ctx.sx       = sx_c;
+    ctx.sy       = sy_c;
+    ctx.sz       = sz_c;
+
+    let res = sanitize_state(step_cell(ctx));
+    state_out[vid] = res;
+  }
+}
+")
+
+  (defn step-prefix-wgsl []
+    (String.concat &[@ShadersCommon.header @step-bindings-and-sdk]))
+
+  (defn step-suffix-wgsl []
+    (String.copy step-suffix-body))
+
+  (defn step-default-wgsl []
+    (String.concat &[@ShadersCommon.header @step-bindings-and-sdk @clean-default-sierpinski-rule @step-suffix-body]))
+)

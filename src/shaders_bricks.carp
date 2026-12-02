@@ -1,0 +1,791 @@
+;; =============================================================================
+;; ca_workshop / src/shaders_bricks.carp
+;; Unified 2-Level 8^3 Sparse Brick Engine (64^3 .. 1024^3, Zero CPU Readbacks):
+;;   1. nav-init-wgsl     — Reset free_ring, page_tab, step counter & 3D textures
+;;   2. seed-scan-wgsl    — Analytic + Ray-Snapped Brick & 1-Brick Moat Allocator
+;;   3. nav-prep-wgsl     — 1-Thread Step Prep & GPU Step Counter Increment
+;;   4. pack-atlas-wgsl   — Indirect 10^3 Guttered 320^3 Atlas + 128^3 Mip0 + Stats
+;;   5. mip-down-wgsl     — 4-Level 2x2x2 Box + Max-Occ Mip Downsampler
+;;   6. brick-gc-wgsl     — 27-Brick Empty-Moat Garbage Collector & Clean Zeroer
+;;   7. brick-dilate-wgsl — Lock-Free 26-Neighbor Halo Expander
+;;   8. bm-op-wgsl        — Compact Defragmenting GPU Bookmark Save/Restore
+;; =============================================================================
+
+(defmodule ShadersBricks
+
+  (defn nav-init-wgsl []
+    (String.concat &[
+      @ShadersCommon.header
+      @"
+@group(0) @binding(0) var<uniform> u: SimParams;
+@group(0) @binding(1) var<storage, read_write> nav_rw: array<u32>;
+@group(0) @binding(2) var page_tex_w: texture_storage_3d<r32uint, write>;
+@group(0) @binding(3) var atlas_w: texture_storage_3d<rgba16float, write>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let gn_u   = u32(u.u0.x);
+  let pt_dim = gn_u >> 3u;
+  let pt_vox = pt_dim * pt_dim * pt_dim;
+  let mb     = u32(u.u10.x);
+  let idx    = gid.x;
+
+  if (idx == 0u) {
+    nav_rw[0]  = 0u; nav_rw[1] = 1u; nav_rw[2] = 1u; nav_rw[3] = 0u;
+    nav_rw[4]  = 0u; nav_rw[5] = 1u; nav_rw[6] = 1u; nav_rw[7] = 0u;
+    nav_rw[8]  = 0u; // free_head
+    nav_rw[9]  = 0u; // free_tail
+    nav_rw[10] = 0u; // alloc_used
+    nav_rw[11] = 0u;
+    nav_rw[12] = 0u; // exact GPU discrete step counter!
+    nav_rw[13] = 0u; nav_rw[14] = 0u; nav_rw[15] = 0u;
+  }
+
+  if (idx < mb) {
+    nav_rw[nav_act_off(mb, 0u) + idx] = 0u;
+    nav_rw[nav_act_off(mb, 1u) + idx] = 0u;
+    nav_rw[nav_free_off(mb) + idx]    = idx;
+    nav_rw[nav_flags_off(mb) + idx]   = 0u;
+  }
+
+  if (idx < pt_vox) {
+    nav_rw[nav_pt_off(mb) + idx] = EMPTY_BRICK;
+    let bx = idx % pt_dim;
+    let t  = idx / pt_dim;
+    let by = t % pt_dim;
+    let bz = t / pt_dim;
+    textureStore(page_tex_w, vec3<i32>(i32(bx), i32(by), i32(bz)), vec4<u32>(EMPTY_BRICK, 0u, 0u, 0u));
+  }
+
+  if (idx < (mb << 4u)) {
+    let slot   = idx >> 4u;
+    let sub    = idx & 15u;
+    let ag     = select(select(32u, 16u, mb <= 4096u), 8u, mb <= 512u);
+    let ash    = select(select(5u, 4u, mb <= 4096u), 3u, mb <= 512u);
+    let ab_ori = vec3<i32>(
+      i32(slot & (ag - 1u)) * 10,
+      i32((slot >> ash) & (ag - 1u)) * 10,
+      i32(slot >> (ash * 2u)) * 10
+    );
+    let k0 = sub * 63u;
+    let k1 = min(1000u, k0 + 63u);
+    for (var k = k0; k < k1; k = k + 1u) {
+      let sx = i32(k % 10u);
+      let t  = k / 10u;
+      let sy = i32(t % 10u);
+      let sz = i32(t / 10u);
+      textureStore(atlas_w, ab_ori + vec3<i32>(sx, sy, sz), vec4<f32>(0.0));
+    }
+  }
+}
+"]))
+
+  (defn seed-scan-wgsl []
+    (String.concat &[
+      @ShadersCommon.header
+      @"
+@group(0) @binding(0) var<uniform> u: SimParams;
+@group(0) @binding(1) var<storage, read_write> nav_rw: array<atomic<u32>>;
+@group(0) @binding(2) var page_tex_w: texture_storage_3d<r32uint, write>;
+@group(0) @binding(3) var vol_tex: texture_3d<f32>;
+
+fn try_claim_brick(
+  bx: u32, by: u32, bz: u32,
+  pt_dim: u32, mb: u32, ping: u32
+) {
+  let pt_i = nav_pt_off(mb) + pt_flat(bx, by, bz, pt_dim);
+  if (atomicLoad(&nav_rw[pt_i]) != EMPTY_BRICK) {
+    return;
+  }
+  let res = atomicCompareExchangeWeak(&nav_rw[pt_i], EMPTY_BRICK, CLAIM_BRICK);
+  if (!res.exchanged) {
+    return;
+  }
+  let used = atomicAdd(&nav_rw[10], 1u);
+  if (used >= mb) {
+    atomicSub(&nav_rw[10], 1u);
+    atomicStore(&nav_rw[3], 1u);
+    atomicStore(&nav_rw[pt_i], EMPTY_BRICK);
+    return;
+  }
+  let pop_i = atomicAdd(&nav_rw[8], 1u) & (mb - 1u);
+  let slot  = atomicLoad(&nav_rw[nav_free_off(mb) + pop_i]);
+  atomicStore(&nav_rw[pt_i], slot);
+  textureStore(page_tex_w, vec3<i32>(i32(bx), i32(by), i32(bz)), vec4<u32>(slot, 0u, 0u, 0u));
+
+  let hdr_i = select(0u, 4u, ping != 0u);
+  let dst   = atomicAdd(&nav_rw[hdr_i], 1u);
+  atomicStore(&nav_rw[nav_act_off(mb, ping) + dst], pack_bcoord(bx, by, bz));
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let gn     = u.u0.x;
+  let gn_u   = u32(gn);
+  let pt_dim = gn_u >> 3u;
+  let pt_i   = i32(pt_dim);
+  let mb     = u32(u.u10.x);
+  let c_dim  = u32(u.u10.y);
+  let ping   = u32(u.u10.z);
+  let wall_m = u.u1.w;
+  let act    = u.u7.w;
+
+  // Live Interactive Spark / Brush Allocator (dispatched 4x4x4 = 16x16x16 brick box)
+  if (act >= 0.5) {
+    if (act >= 2.5 || gid.x >= 16u || gid.y >= 16u || gid.z >= 16u) { return; }
+    let hit_p  = find_ray_target_coarse(vol_tex, u.u4.xyz, u.u7.xyz, gn, c_dim, act);
+    let c_bc   = vec3<i32>(floor(hit_p * 0.125));
+    let raw_bc = c_bc + vec3<i32>(gid) - vec3<i32>(8);
+    if (wall_m > 0.5 && (raw_bc.x < 0 || raw_bc.x >= pt_i || raw_bc.y < 0 || raw_bc.y >= pt_i || raw_bc.z < 0 || raw_bc.z >= pt_i)) {
+      return;
+    }
+    let bx    = coord_n(raw_bc.x, pt_i, wall_m);
+    let by    = coord_n(raw_bc.y, pt_i, wall_m);
+    let bz    = coord_n(raw_bc.z, pt_i, wall_m);
+    let b_ctr = (vec3<f32>(f32(bx), f32(by), f32(bz)) + vec3<f32>(0.5)) * 8.0;
+    let rad_p = select(2.0, max(2.0, u.u9.w), act >= 1.5);
+    var dv    = b_ctr - hit_p;
+    if (wall_m < 0.5) {
+      dv = dv - gn * round(dv / gn);
+    }
+    if (length(dv) <= rad_p * 1.25 + 14.0) {
+      try_claim_brick(bx, by, bz, pt_dim, mb, ping);
+    }
+    return;
+  }
+
+  // Boot / Reset Seeder Scan across (pt_dim, pt_dim, pt_dim)
+  if (gid.x >= pt_dim || gid.y >= pt_dim || gid.z >= pt_dim) { return; }
+  let seed_mode = u.u1.x;
+  if (seed_mode >= 4.5) {
+    return; // Mode 5: Empty sterile canvas (0 active bricks!)
+  }
+
+  let b_ctr  = (vec3<f32>(gid) + vec3<f32>(0.5)) * 8.0;
+  let ctr_f  = vec3<f32>(0.5 * gn + 0.5);
+  let corn_f = vec3<f32>(f32(max(4u, gn_u / 8u)) + 0.5);
+  let s_rad  = max(1.5, u.u1.y);
+
+  var need_alloc = false;
+  if (seed_mode < 0.5) {
+    if (length(b_ctr - ctr_f) <= 15.0) { need_alloc = true; }
+  } else if (seed_mode < 1.5) {
+    if (length(b_ctr - corn_f) <= 15.0) { need_alloc = true; }
+  } else if (seed_mode < 2.5) {
+    if (length(b_ctr - ctr_f) <= 18.0) { need_alloc = true; }
+  } else if (seed_mode < 3.5) {
+    if (length(b_ctr - ctr_f) <= s_rad + 15.0) { need_alloc = true; }
+  } else {
+    let r_bound = max(5.0, s_rad * 1.45) + max(2.2, s_rad * 0.36) + 15.0;
+    if (length(b_ctr - ctr_f) <= r_bound) { need_alloc = true; }
+  }
+
+  if (need_alloc) {
+    try_claim_brick(gid.x, gid.y, gid.z, pt_dim, mb, ping);
+  }
+}
+"]))
+
+  (defn nav-prep-wgsl []
+    @"
+struct PrepUni {
+  next_ping: u32,
+  inc_step:  u32,
+  pad1:      u32,
+  pad2:      u32,
+};
+
+@group(0) @binding(0) var<uniform> pu: PrepUni;
+@group(0) @binding(1) var<storage, read_write> nav_rw: array<u32>;
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_main() {
+  let base = select(0u, 4u, pu.next_ping != 0u);
+  nav_rw[base + 0u] = 0u;
+  nav_rw[base + 1u] = 1u;
+  nav_rw[base + 2u] = 1u;
+  if (pu.inc_step != 0u) {
+    nav_rw[12] = nav_rw[12] + 1u;
+  }
+}
+")
+
+  (defn pack-atlas-wgsl []
+    (String.concat &[
+      @ShadersCommon.header
+      @"
+struct PackUni {
+  src_ping: u32,
+  pad0:     u32,
+  pad1:     u32,
+  pad2:     u32,
+};
+
+@group(0) @binding(0) var<uniform> u: SimParams;
+@group(0) @binding(1) var<uniform> pu: PackUni;
+@group(0) @binding(2) var<storage, read> state_in: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> mip_buf: array<vec2<u32>>;
+@group(0) @binding(4) var<storage, read_write> stats: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> nav_rw: array<u32>;
+@group(0) @binding(6) var atlas_w: texture_storage_3d<rgba16float, write>;
+
+var<workgroup> wg_slots: array<u32, 27>;
+var<workgroup> smem_rgba: array<vec2<u32>, 512>;
+var<workgroup> wg_r:     array<u32, 256>;
+var<workgroup> wg_g:     array<u32, 256>;
+var<workgroup> wg_b:     array<u32, 256>;
+var<workgroup> wg_act:   array<u32, 256>;
+var<workgroup> wg_peak:  array<u32, 256>;
+var<workgroup> wg_flags: atomic<u32>;
+
+fn load_atlas_rgba(slot: u32, lx: u32, ly: u32, lz: u32, gvox: vec3<f32>, inv_gn: f32, mb: u32, pal_mode: f32) -> vec4<f32> {
+  if (slot >= mb) {
+    return vec4<f32>(0.0);
+  }
+  let st = state_in[brick_vox_idx(slot, lx, ly, lz)];
+  return eval_palette_rgba(st, gvox * inv_gn, pal_mode);
+}
+
+@compute @workgroup_size(8, 8, 4)
+fn cs_main(
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(workgroup_id)        wid: vec3<u32>
+) {
+  let grid_n    = u.u0.x;
+  let inv_gn    = 1.0 / grid_n;
+  let gn_u      = u32(grid_n);
+  let pt_dim    = gn_u >> 3u;
+  let pt_i      = i32(pt_dim);
+  let mb        = u32(u.u10.x);
+  let coarse_u  = u32(u.u10.y);
+  let wall_mode = u.u1.w;
+  let pal_mode  = u.u11.x;
+
+  let tid  = (lid.z << 6u) | (lid.y << 3u) | lid.x;
+  let b_pk = nav_rw[nav_act_off(mb, pu.src_ping) + wid.x];
+  let bc   = unpack_bcoord(b_pk);
+  let pt_o = nav_pt_off(mb);
+
+  if (tid < 27u) {
+    let dz  = i32(tid / 9u) - 1;
+    let rem = tid % 9u;
+    let dy  = i32(rem / 3u) - 1;
+    let dx  = i32(rem % 3u) - 1;
+    let nbx = i32(bc.x) + dx;
+    let nby = i32(bc.y) + dy;
+    let nbz = i32(bc.z) + dz;
+    if (wall_mode > 0.5 && (nbx < 0 || nbx >= pt_i || nby < 0 || nby >= pt_i || nbz < 0 || nbz >= pt_i)) {
+      wg_slots[tid] = EMPTY_BRICK;
+    } else {
+      wg_slots[tid] = nav_rw[pt_o + pt_flat(wrap_n(nbx, pt_i), wrap_n(nby, pt_i), wrap_n(nbz, pt_i), pt_dim)];
+    }
+  }
+  if (tid == 0u) {
+    atomicStore(&wg_flags, 0u);
+    if (wid.x == 0u) {
+      atomicStore(&stats[8],  nav_rw[10]); // active_bricks
+      atomicStore(&stats[9],  mb);         // max_bricks
+      atomicStore(&stats[10], nav_rw[3]);  // pool_full
+      nav_rw[3] = 0u;
+    }
+  }
+  workgroupBarrier();
+
+  let my_slot = wg_slots[13];
+  let valid_b = my_slot < mb;
+
+  let ag     = select(select(32u, 16u, mb <= 4096u), 8u, mb <= 512u);
+  let ash    = select(select(5u, 4u, mb <= 4096u), 3u, mb <= 512u);
+  let ab_ori = vec3<i32>(
+    i32(my_slot & (ag - 1u)) * 10,
+    i32((my_slot >> ash) & (ag - 1u)) * 10,
+    i32(my_slot >> (ash * 2u)) * 10
+  );
+
+  // Cooperatively write all 1,000 (10x10x10) guttered RGBA16Float texels into atlas_tex
+  let base_gvox = vec3<f32>(bc * 8u);
+  for (var idx = tid; idx < 1000u; idx = idx + 256u) {
+    let sx  = idx % 10u;
+    let tmp = idx / 10u;
+    let sy  = tmp % 10u;
+    let sz  = tmp / 10u;
+
+    let ox = select(select(0, -1, sx == 0u), 1, sx == 9u);
+    let oy = select(select(0, -1, sy == 0u), 1, sy == 9u);
+    let oz = select(select(0, -1, sz == 0u), 1, sz == 9u);
+
+    let lx = u32((i32(sx) - 1 + 8) & 7);
+    let ly = u32((i32(sy) - 1 + 8) & 7);
+    let lz = u32((i32(sz) - 1 + 8) & 7);
+
+    var pk_v = vec2<u32>(0u);
+    if (valid_b) {
+      let nslot = wg_slots[nb27_idx(ox, oy, oz)];
+      let gvox  = base_gvox + vec3<f32>(f32(i32(sx) - 1) + 0.5, f32(i32(sy) - 1) + 0.5, f32(i32(sz) - 1) + 0.5);
+      let rgba  = load_atlas_rgba(nslot, lx, ly, lz, gvox, inv_gn, mb, pal_mode);
+      pk_v      = vec2<u32>(pack2x16float(rgba.xy), pack2x16float(rgba.zw));
+      textureStore(atlas_w, ab_ori + vec3<i32>(i32(sx), i32(sy), i32(sz)), rgba);
+    }
+    if (ox == 0 && oy == 0 && oz == 0) {
+      smem_rgba[(lz << 6u) | (ly << 3u) | lx] = pk_v;
+    }
+  }
+  workgroupBarrier();
+
+  var r_fix    = 0u;
+  var g_fix    = 0u;
+  var b_fix    = 0u;
+  var is_act   = 0u;
+  var peak_fix = 0u;
+  var my_flg   = 0u;
+
+  if (valid_b) {
+    for (var z_half = 0u; z_half < 2u; z_half = z_half + 1u) {
+      let lz  = lid.z + z_half * 4u;
+      let vid = brick_vox_idx(my_slot, lid.x, lid.y, lz);
+      let st  = state_in[vid];
+      let mag = max(max(abs(st.x), abs(st.y)), max(abs(st.z), st.w));
+      if (mag > 1e-4) {
+        my_flg = my_flg | 1u;
+        if (lid.x < 2u || lid.x > 5u || lid.y < 2u || lid.y > 5u || lz < 2u || lz > 5u) {
+          my_flg = my_flg | 2u;
+        }
+      }
+      if (st.w >= u.u2.y) {
+        is_act = is_act + 1u;
+      }
+      r_fix    = r_fix + u32(max(0.0, st.x) * 4096.0 + 0.5);
+      g_fix    = g_fix + u32(max(0.0, st.y) * 4096.0 + 0.5);
+      b_fix    = b_fix + u32(max(0.0, st.z) * 4096.0 + 0.5);
+      peak_fix = max(peak_fix, u32(clamp(st.w, 0.0, 16.0) * 4096.0 + 0.5));
+    }
+
+    if (my_flg != 0u) {
+      atomicOr(&wg_flags, my_flg);
+    }
+
+    // Downsample interior 8x8x8 -> c_per_b^3 texels of 128^3 Coarse Overview Mip 0
+    let c_per_b = max(1u, coarse_u / pt_dim);
+    let box_w   = 8u / c_per_b;
+    let c_tot   = c_per_b * c_per_b * c_per_b;
+    let c_str   = max(coarse_u, 32u);
+    for (var ci = tid; ci < c_tot; ci = ci + 256u) {
+      let cx  = ci % c_per_b;
+      let ct  = ci / c_per_b;
+      let cy  = ct % c_per_b;
+      let cz  = ct / c_per_b;
+      let lx0 = cx * box_w;
+      let ly0 = cy * box_w;
+      let lz0 = cz * box_w;
+
+      var acc_rgb = vec3<f32>(0.0);
+      var max_occ = 0.0;
+      for (var dz = 0u; dz < box_w; dz = dz + 1u) {
+        for (var dy = 0u; dy < box_w; dy = dy + 1u) {
+          for (var dx = 0u; dx < box_w; dx = dx + 1u) {
+            let pk  = smem_rgba[((lz0 + dz) << 6u) | ((ly0 + dy) << 3u) | (lx0 + dx)];
+            let sv  = vec4<f32>(unpack2x16float(pk.x), unpack2x16float(pk.y));
+            acc_rgb = acc_rgb + sv.xyz;
+            max_occ = max(max_occ, sv.w);
+          }
+        }
+      }
+      let inv_cnt = 1.0 / f32(box_w * box_w * box_w);
+      let avg_rgb = acc_rgb * inv_cnt;
+      let gx_c    = bc.x * c_per_b + cx;
+      let gy_c    = bc.y * c_per_b + cy;
+      let gz_c    = bc.z * c_per_b + cz;
+      let m_idx   = (gz_c * coarse_u + gy_c) * c_str + gx_c;
+      mip_buf[m_idx] = vec2<u32>(
+        pack2x16float(avg_rgb.xy),
+        pack2x16float(vec2<f32>(avg_rgb.z, max_occ))
+      );
+    }
+  }
+
+  wg_r[tid]    = r_fix;
+  wg_g[tid]    = g_fix;
+  wg_b[tid]    = b_fix;
+  wg_act[tid]  = is_act;
+  wg_peak[tid] = peak_fix;
+  workgroupBarrier();
+
+  for (var s = 128u; s > 0u; s = s >> 1u) {
+    if (tid < s) {
+      wg_r[tid]    = wg_r[tid]    + wg_r[tid + s];
+      wg_g[tid]    = wg_g[tid]    + wg_g[tid + s];
+      wg_b[tid]    = wg_b[tid]    + wg_b[tid + s];
+      wg_act[tid]  = wg_act[tid]  + wg_act[tid + s];
+      wg_peak[tid] = max(wg_peak[tid], wg_peak[tid + s]);
+    }
+    workgroupBarrier();
+  }
+
+  if (valid_b && tid == 0u) {
+    nav_rw[nav_flags_off(mb) + my_slot] = atomicLoad(&wg_flags);
+    if (wg_r[0] > 0u) {
+      atomicAdd(&stats[0], wg_r[0] & 4095u);
+      atomicAdd(&stats[4], wg_r[0] >> 12u);
+    }
+    if (wg_g[0] > 0u) {
+      atomicAdd(&stats[1], wg_g[0] & 4095u);
+      atomicAdd(&stats[5], wg_g[0] >> 12u);
+    }
+    if (wg_b[0] > 0u) {
+      atomicAdd(&stats[2], wg_b[0] & 4095u);
+      atomicAdd(&stats[6], wg_b[0] >> 12u);
+    }
+    if (wg_act[0] > 0u) {
+      atomicAdd(&stats[3], wg_act[0]);
+    }
+    if (wg_peak[0] > 0u) {
+      atomicMax(&stats[7], wg_peak[0]);
+    }
+  }
+}
+"]))
+
+  (defn mip-down-wgsl []
+    @"
+struct MipUni {
+  src_dim: u32,
+  dst_dim: u32,
+  src_off: u32,
+  dst_off: u32,
+};
+
+@group(0) @binding(0) var<uniform> mu: MipUni;
+@group(0) @binding(1) var<storage, read_write> mip_buf: array<vec2<u32>>;
+
+fn unpack_rgba(v: vec2<u32>) -> vec4<f32> {
+  return vec4<f32>(unpack2x16float(v.x), unpack2x16float(v.y));
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let dd = mu.dst_dim;
+  if (gid.x >= dd || gid.y >= dd || gid.z >= dd) { return; }
+
+  let sd       = mu.src_dim;
+  let s_stride = max(sd, 32u);
+  let d_stride = max(dd, 32u);
+  let bx       = gid.x * 2u;
+  let by       = gid.y * 2u;
+  let bz       = gid.z * 2u;
+
+  var acc_rgb = vec3<f32>(0.0);
+  var max_occ = 0.0;
+  for (var oz = 0u; oz < 2u; oz = oz + 1u) {
+    for (var oy = 0u; oy < 2u; oy = oy + 1u) {
+      for (var ox = 0u; ox < 2u; ox = ox + 1u) {
+        let si  = mu.src_off + ((bz + oz) * sd + (by + oy)) * s_stride + (bx + ox);
+        let val = unpack_rgba(mip_buf[si]);
+        acc_rgb = acc_rgb + val.xyz;
+        max_occ = max(max_occ, val.w);
+      }
+    }
+  }
+
+  let avg_rgb = acc_rgb * 0.125;
+  let di      = mu.dst_off + (gid.z * dd + gid.y) * d_stride + gid.x;
+  mip_buf[di] = vec2<u32>(
+    pack2x16float(avg_rgb.xy),
+    pack2x16float(vec2<f32>(avg_rgb.z, max_occ))
+  );
+}
+")
+
+  (defn brick-gc-wgsl []
+    (String.concat &[
+      @ShadersCommon.header
+      @"
+struct GcUni {
+  src_ping: u32,
+  dst_ping: u32,
+  pad0:     u32,
+  pad1:     u32,
+};
+
+@group(0) @binding(0) var<uniform> u: SimParams;
+@group(0) @binding(1) var<uniform> gu: GcUni;
+@group(0) @binding(2) var<storage, read_write> nav_rw: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read_write> state_a: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> state_b: array<vec4<f32>>;
+@group(0) @binding(5) var page_tex_w: texture_storage_3d<r32uint, write>;
+@group(0) @binding(6) var atlas_w: texture_storage_3d<rgba16float, write>;
+
+var<workgroup> wg_keep: atomic<u32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(workgroup_id)        wid: vec3<u32>
+) {
+  let gn_u      = u32(u.u0.x);
+  let pt_dim    = gn_u >> 3u;
+  let pt_i      = i32(pt_dim);
+  let mb        = u32(u.u10.x);
+  let wall_mode = u.u1.w;
+  let tid       = lid.x;
+
+  if (tid == 0u) {
+    atomicStore(&wg_keep, 0u);
+  }
+  workgroupBarrier();
+
+  let b_pk    = atomicLoad(&nav_rw[nav_act_off(mb, gu.src_ping) + wid.x]);
+  let bc      = unpack_bcoord(b_pk);
+  let pt_o    = nav_pt_off(mb);
+  let flg_o   = nav_flags_off(mb);
+  let my_pt   = pt_o + pt_flat(bc.x, bc.y, bc.z, pt_dim);
+  let my_slot = atomicLoad(&nav_rw[my_pt]);
+  let valid_b = my_slot < mb;
+
+  if (valid_b && tid < 27u) {
+    let dz  = i32(tid / 9u) - 1;
+    let rem = tid % 9u;
+    let dy  = i32(rem / 3u) - 1;
+    let dx  = i32(rem % 3u) - 1;
+    let nbx = i32(bc.x) + dx;
+    let nby = i32(bc.y) + dy;
+    let nbz = i32(bc.z) + dz;
+    if (!(wall_mode > 0.5 && (nbx < 0 || nbx >= pt_i || nby < 0 || nby >= pt_i || nbz < 0 || nbz >= pt_i))) {
+      let wx = wrap_n(nbx, pt_i);
+      let wy = wrap_n(nby, pt_i);
+      let wz = wrap_n(nbz, pt_i);
+      let ns = atomicLoad(&nav_rw[pt_o + pt_flat(wx, wy, wz, pt_dim)]);
+      if (ns < mb) {
+        if (atomicLoad(&nav_rw[flg_o + ns]) != 0u) {
+          atomicOr(&wg_keep, 1u);
+        }
+      }
+    }
+  }
+  workgroupBarrier();
+
+  let keep = atomicLoad(&wg_keep) != 0u;
+  if (valid_b) {
+    if (keep) {
+      if (tid == 0u) {
+        let hdr_d = select(0u, 4u, gu.dst_ping != 0u);
+        let dst   = atomicAdd(&nav_rw[hdr_d], 1u);
+        atomicStore(&nav_rw[nav_act_off(mb, gu.dst_ping) + dst], b_pk);
+      }
+    } else {
+      let base_v = my_slot << 9u;
+      for (var k = 0u; k < 8u; k = k + 1u) {
+        let vi = base_v + tid * 8u + k;
+        state_a[vi] = vec4<f32>(0.0);
+        state_b[vi] = vec4<f32>(0.0);
+      }
+      let ag     = select(select(32u, 16u, mb <= 4096u), 8u, mb <= 512u);
+      let ash    = select(select(5u, 4u, mb <= 4096u), 3u, mb <= 512u);
+      let ab_ori = vec3<i32>(
+        i32(my_slot & (ag - 1u)) * 10,
+        i32((my_slot >> ash) & (ag - 1u)) * 10,
+        i32(my_slot >> (ash * 2u)) * 10
+      );
+      for (var ai = tid; ai < 1000u; ai = ai + 64u) {
+        let sx = i32(ai % 10u);
+        let t  = ai / 10u;
+        let sy = i32(t % 10u);
+        let sz = i32(t / 10u);
+        textureStore(atlas_w, ab_ori + vec3<i32>(sx, sy, sz), vec4<f32>(0.0));
+      }
+    }
+  }
+  workgroupBarrier();
+
+  if (valid_b && !keep && tid == 0u) {
+    atomicStore(&nav_rw[flg_o + my_slot], 0u);
+    atomicStore(&nav_rw[my_pt], EMPTY_BRICK);
+    textureStore(page_tex_w, vec3<i32>(i32(bc.x), i32(bc.y), i32(bc.z)), vec4<u32>(EMPTY_BRICK, 0u, 0u, 0u));
+    let push_i = atomicAdd(&nav_rw[9], 1u) & (mb - 1u);
+    atomicStore(&nav_rw[nav_free_off(mb) + push_i], my_slot);
+    atomicSub(&nav_rw[10], 1u);
+  }
+}
+"]))
+
+  (defn brick-dilate-wgsl []
+    (String.concat &[
+      @ShadersCommon.header
+      @"
+struct DilUni {
+  src_ping: u32,
+  dst_ping: u32,
+  pad0:     u32,
+  pad1:     u32,
+};
+
+@group(0) @binding(0) var<uniform> u: SimParams;
+@group(0) @binding(1) var<uniform> du: DilUni;
+@group(0) @binding(2) var<storage, read_write> nav_rw: array<atomic<u32>>;
+@group(0) @binding(3) var page_tex_w: texture_storage_3d<r32uint, write>;
+
+@compute @workgroup_size(32, 1, 1)
+fn cs_main(
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(workgroup_id)        wid: vec3<u32>
+) {
+  let gn_u      = u32(u.u0.x);
+  let pt_dim    = gn_u >> 3u;
+  let pt_i      = i32(pt_dim);
+  let mb        = u32(u.u10.x);
+  let wall_mode = u.u1.w;
+  let tid       = lid.x;
+
+  if (tid >= 27u || tid == 13u) { return; }
+
+  let b_pk    = atomicLoad(&nav_rw[nav_act_off(mb, du.src_ping) + wid.x]);
+  let bc      = unpack_bcoord(b_pk);
+  let pt_o    = nav_pt_off(mb);
+  let my_slot = atomicLoad(&nav_rw[pt_o + pt_flat(bc.x, bc.y, bc.z, pt_dim)]);
+  if (my_slot >= mb) { return; }
+
+  let my_flg = atomicLoad(&nav_rw[nav_flags_off(mb) + my_slot]);
+  if ((my_flg & 2u) == 0u) {
+    return;
+  }
+
+  let dz  = i32(tid / 9u) - 1;
+  let rem = tid % 9u;
+  let dy  = i32(rem / 3u) - 1;
+  let dx  = i32(rem % 3u) - 1;
+  let nbx = i32(bc.x) + dx;
+  let nby = i32(bc.y) + dy;
+  let nbz = i32(bc.z) + dz;
+
+  if (wall_mode > 0.5 && (nbx < 0 || nbx >= pt_i || nby < 0 || nby >= pt_i || nbz < 0 || nbz >= pt_i)) {
+    return;
+  }
+  let wx   = wrap_n(nbx, pt_i);
+  let wy   = wrap_n(nby, pt_i);
+  let wz   = wrap_n(nbz, pt_i);
+  let nb_p = pt_o + pt_flat(wx, wy, wz, pt_dim);
+
+  if (atomicLoad(&nav_rw[nb_p]) != EMPTY_BRICK) {
+    return;
+  }
+  let res = atomicCompareExchangeWeak(&nav_rw[nb_p], EMPTY_BRICK, CLAIM_BRICK);
+  if (!res.exchanged) {
+    return;
+  }
+
+  let used = atomicAdd(&nav_rw[10], 1u);
+  if (used >= mb) {
+    atomicSub(&nav_rw[10], 1u);
+    atomicStore(&nav_rw[3], 1u);
+    atomicStore(&nav_rw[nb_p], EMPTY_BRICK);
+    return;
+  }
+
+  let pop_i = atomicAdd(&nav_rw[8], 1u) & (mb - 1u);
+  let slot  = atomicLoad(&nav_rw[nav_free_off(mb) + pop_i]);
+  atomicStore(&nav_rw[nav_flags_off(mb) + slot], 0u);
+  atomicStore(&nav_rw[nb_p], slot);
+  textureStore(page_tex_w, vec3<i32>(i32(wx), i32(wy), i32(wz)), vec4<u32>(slot, 0u, 0u, 0u));
+
+  let hdr_i = select(0u, 4u, du.dst_ping != 0u);
+  let dst   = atomicAdd(&nav_rw[hdr_i], 1u);
+  atomicStore(&nav_rw[nav_act_off(mb, du.dst_ping) + dst], pack_bcoord(wx, wy, wz));
+}
+"]))
+
+  (defn bm-op-wgsl []
+    (String.concat &[
+      @ShadersCommon.header
+      @"
+struct BmUni {
+  mode:   u32,
+  ping:   u32,
+  bm_cap: u32,
+  pad0:   u32,
+};
+
+@group(0) @binding(0) var<uniform> u: SimParams;
+@group(0) @binding(1) var<uniform> bu: BmUni;
+@group(0) @binding(2) var<storage, read_write> nav_rw: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read_write> state_cur: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> bm_meta: array<atomic<u32>>;
+@group(0) @binding(5) var page_tex_w: texture_storage_3d<r32uint, write>;
+@group(0) @binding(6) var<storage, read_write> bm_pool: array<vec4<f32>>;
+
+var<workgroup> wg_idx: u32;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(workgroup_id)        wid: vec3<u32>
+) {
+  let gn_u   = u32(u.u0.x);
+  let pt_dim = gn_u >> 3u;
+  let mb     = u32(u.u10.x);
+  let tid    = lid.x;
+
+  if (bu.mode == 0u) {
+    // Save active bricks into compact bm_pool
+    let b_pk    = atomicLoad(&nav_rw[nav_act_off(mb, bu.ping) + wid.x]);
+    let bc      = unpack_bcoord(b_pk);
+    let my_slot = atomicLoad(&nav_rw[nav_pt_off(mb) + pt_flat(bc.x, bc.y, bc.z, pt_dim)]);
+    if (tid == 0u) {
+      if (wid.x == 0u) {
+        atomicStore(&bm_meta[1], atomicLoad(&nav_rw[12])); // save exact GPU step!
+      }
+      if (my_slot < mb) {
+        let idx = atomicAdd(&bm_meta[0], 1u);
+        wg_idx = idx;
+        if (idx < bu.bm_cap) {
+          atomicStore(&bm_meta[16u + idx], b_pk);
+        }
+      } else {
+        wg_idx = 0xFFFFFFFFu;
+      }
+    }
+    workgroupBarrier();
+    let dst_i = wg_idx;
+    if (dst_i < bu.bm_cap && my_slot < mb) {
+      let src_base = my_slot << 9u;
+      let dst_base = dst_i << 9u;
+      for (var k = 0u; k < 8u; k = k + 1u) {
+        let off = tid * 8u + k;
+        bm_pool[dst_base + off] = state_cur[src_base + off];
+      }
+    }
+  } else {
+    // Restore saved bricks cleanly after nav-init (100% uniform control flow across workgroupBarrier!)
+    if (tid == 0u) {
+      let saved_n = min(atomicLoad(&bm_meta[0]), bu.bm_cap);
+      if (wid.x == 0u) {
+        atomicStore(&nav_rw[12], atomicLoad(&bm_meta[1]));
+      }
+      if (wid.x < saved_n) {
+        let b_pk  = atomicLoad(&bm_meta[16u + wid.x]);
+        let bc    = unpack_bcoord(b_pk);
+        let pop_i = atomicAdd(&nav_rw[8], 1u) & (mb - 1u);
+        let slot  = atomicLoad(&nav_rw[nav_free_off(mb) + pop_i]);
+        atomicAdd(&nav_rw[10], 1u);
+        atomicStore(&nav_rw[nav_pt_off(mb) + pt_flat(bc.x, bc.y, bc.z, pt_dim)], slot);
+        textureStore(page_tex_w, vec3<i32>(i32(bc.x), i32(bc.y), i32(bc.z)), vec4<u32>(slot, 0u, 0u, 0u));
+        let hdr_i = select(0u, 4u, bu.ping != 0u);
+        let dst   = atomicAdd(&nav_rw[hdr_i], 1u);
+        atomicStore(&nav_rw[nav_act_off(mb, bu.ping) + dst], b_pk);
+        wg_idx = slot;
+      } else {
+        wg_idx = EMPTY_BRICK;
+      }
+    }
+    workgroupBarrier();
+    let slot = wg_idx;
+    if (slot < mb) {
+      let src_base = wid.x << 9u;
+      let dst_base = slot << 9u;
+      for (var k = 0u; k < 8u; k = k + 1u) {
+        let off = tid * 8u + k;
+        state_cur[dst_base + off] = bm_pool[src_base + off];
+      }
+    }
+  }
+}
+"]))
+)

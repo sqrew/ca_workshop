@@ -1,0 +1,172 @@
+;; =============================================================================
+;; ca_workshop / src/camera.carp
+;; Orthonormal 3D Workshop Camera: Orbit, Shift+LMB / MMB Pan & 3D Ray Brush
+;; =============================================================================
+
+(register ca-stop-auto-spin (Fn [] ()) "ca_stop_auto_spin")
+(register ca-brush-tool     (Fn [] Float) "ca_get_brush_tool")
+
+(deftype OrbitCam [
+  yaw      Float
+  pitch    Float
+  dist     Float
+  tx       Float
+  ty       Float
+  tz       Float
+  dragging Bool
+  panning  Bool
+  prev-mx  Double
+  prev-my  Double
+  prev-lmb Bool
+  prev-rmb Bool
+  ;; Computed orthonormal frame & mouse 3D brush ray target
+  px       Float
+  py       Float
+  pz       Float
+  fx       Float
+  fy       Float
+  fz       Float
+  rx       Float
+  ry       Float
+  rz       Float
+  poke-x   Float
+  poke-y   Float
+  poke-z   Float
+  poke-act Float
+  grid-n   Float
+])
+
+(defmodule OrbitCam
+  (defn fsin [x] (Double.to-float (Double.sin (Double.from-float x))))
+  (defn fcos [x] (Double.to-float (Double.cos (Double.from-float x))))
+
+  (defn make []
+    (OrbitCam.init
+      0.72f 0.40f 142.0f
+      64.0f 64.0f 64.0f
+      false false 0.0 0.0 false false
+      152.0f 118.0f 152.0f
+      -0.64f -0.39f -0.66f
+      0.71f 0.0f -0.70f
+      64.0f 64.0f 64.0f 0.0f
+      128.0f))
+
+  (defn update! [cam cur-gn mx my lmb rmb mmb shift-down alt-down auto-spin recenter wheel fdt width height]
+    (let [old-gn   @(OrbitCam.grid-n cam)
+          resized  (or (> cur-gn (+ old-gn 0.5f)) (< cur-gn (- old-gn 0.5f)))
+          g-scale  (if resized (/ cur-gn (Float.max 1.0f old-gn)) 1.0f)
+          half-gn  (* 0.5f cur-gn)
+          rec      (/= recenter 0)
+          base-tx  (if rec half-gn (* @(OrbitCam.tx cam) g-scale))
+          base-ty  (if rec half-gn (* @(OrbitCam.ty cam) g-scale))
+          base-tz  (if rec half-gn (* @(OrbitCam.tz cam) g-scale))
+          base-d   (if rec (* 1.12f cur-gn) (* @(OrbitCam.dist cam) g-scale))
+          min-d    (Float.min 10.0f (* 0.14f cur-gn))
+          w-step   (Float.max 2.0f (* base-d 0.115f))
+          new-dist (Float.clamp min-d (* 2.45f cur-gn) (- base-d (* wheel w-step)))
+          pan-on   (or mmb (and lmb shift-down))
+          orbit-on (and lmb (and (not shift-down) (not alt-down)))]
+      (do
+        (OrbitCam.set-grid-n! cam cur-gn)
+        (OrbitCam.set-dist! cam new-dist)
+        (OrbitCam.set-tx! cam base-tx)
+        (OrbitCam.set-ty! cam base-ty)
+        (OrbitCam.set-tz! cam base-tz)
+
+        (if orbit-on
+          (do
+            (OrbitCam.set-panning! cam false)
+            (when @(OrbitCam.dragging cam)
+              (let [dx (Double.to-float (- mx @(OrbitCam.prev-mx cam)))
+                    dy (Double.to-float (- my @(OrbitCam.prev-my cam)))]
+                (do
+                  (OrbitCam.set-yaw! cam (+ @(OrbitCam.yaw cam) (* dx 0.0065f)))
+                  (OrbitCam.set-pitch! cam (Float.clamp -1.44f 1.44f (+ @(OrbitCam.pitch cam) (* dy 0.0065f)))))))
+            (OrbitCam.set-dragging! cam true))
+          (do
+            (OrbitCam.set-dragging! cam false)
+            (when (and (not pan-on) (/= auto-spin 0))
+              (OrbitCam.set-yaw! cam (+ @(OrbitCam.yaw cam) (* fdt 0.055f))))))
+
+        (let [yaw   @(OrbitCam.yaw cam)
+              pitch @(OrbitCam.pitch cam)
+              dist  @(OrbitCam.dist cam)
+              cp    (fcos pitch)
+              sp    (fsin pitch)
+              cy    (fcos yaw)
+              sy    (fsin yaw)
+              ox    (* dist (* cp cy))
+              oy    (* dist sp)
+              oz    (* dist (* cp sy))
+              fl    (Float.sqrt (+ (* ox ox) (+ (* oy oy) (* oz oz))))
+              inv-f (if (> fl 0.001f) (/ -1.0f fl) -1.0f)
+              fx    (* ox inv-f)
+              fy    (* oy inv-f)
+              fz    (* oz inv-f)
+              rl    (Float.sqrt (+ (* fz fz) (* fx fx)))
+              inv-r (if (> rl 0.0001f) (/ 1.0f rl) 1.0f)
+              rx    (* (- 0.0f fz) inv-r)
+              ry    0.0f
+              rz    (* fx inv-r)
+              ux    (- (* ry fz) (* rz fy))
+              uy    (- (* rz fx) (* rx fz))
+              uz    (- (* rx fy) (* ry fx))]
+          (do
+            (if pan-on
+              (do
+                (when @(OrbitCam.panning cam)
+                  (let [dx (Double.to-float (- mx @(OrbitCam.prev-mx cam)))
+                        dy (Double.to-float (- my @(OrbitCam.prev-my cam)))
+                        ps (* dist 0.00165f)
+                        lo (* 0.04f cur-gn)
+                        hi (* 0.96f cur-gn)]
+                    (do
+                      (OrbitCam.set-tx! cam (Float.clamp lo hi (+ @(OrbitCam.tx cam) (* (+ (* (- 0.0f rx) dx) (* ux dy)) ps))))
+                      (OrbitCam.set-ty! cam (Float.clamp lo hi (+ @(OrbitCam.ty cam) (* (+ (* (- 0.0f ry) dx) (* uy dy)) ps))))
+                      (OrbitCam.set-tz! cam (Float.clamp lo hi (+ @(OrbitCam.tz cam) (* (+ (* (- 0.0f rz) dx) (* uz dy)) ps))))
+                      (when (or (> (Float.abs dx) 0.5f) (> (Float.abs dy) 0.5f))
+                        (ca-stop-auto-spin)))))
+                (OrbitCam.set-panning! cam true))
+              (OrbitCam.set-panning! cam false))
+
+            (OrbitCam.set-prev-mx! cam mx)
+            (OrbitCam.set-prev-my! cam my)
+
+            (let [tx       @(OrbitCam.tx cam)
+                  ty       @(OrbitCam.ty cam)
+                  tz       @(OrbitCam.tz cam)
+                  cpx      (+ tx ox)
+                  cpy      (+ ty oy)
+                  cpz      (+ tz oz)
+                  w-f      (Float.from-int (Int.max 1 width))
+                  h-f      (Float.from-int (Int.max 1 height))
+                  aspect   (/ w-f h-f)
+                  just-rmb (and rmb (not @(OrbitCam.prev-rmb cam)))
+                  just-alt (and (and lmb alt-down) (not @(OrbitCam.prev-lmb cam)))
+                  b-tool   (ca-brush-tool)
+                  act      (if just-alt 3.0f (if just-rmb b-tool 0.0f))
+                  ndc-x    (- (* (/ (Double.to-float mx) w-f) 2.0f) 1.0f)
+                  ndc-y    (- 1.0f (* (/ (Double.to-float my) h-f) 2.0f))
+                  tan-fov  0.57735027f
+                  rdx      (+ fx (+ (* rx (* ndc-x (* aspect tan-fov))) (* ux (* ndc-y tan-fov))))
+                  rdy      (+ fy (+ (* ry (* ndc-x (* aspect tan-fov))) (* uy (* ndc-y tan-fov))))
+                  rdz      (+ fz (+ (* rz (* ndc-x (* aspect tan-fov))) (* uz (* ndc-y tan-fov))))
+                  rd-l     (Float.sqrt (+ (* rdx rdx) (+ (* rdy rdy) (* rdz rdz))))
+                  inv-rd   (if (> rd-l 0.0001f) (/ 1.0f rd-l) 1.0f)]
+              (do
+                (OrbitCam.set-prev-lmb! cam lmb)
+                (OrbitCam.set-prev-rmb! cam rmb)
+                (OrbitCam.set-px! cam cpx)
+                (OrbitCam.set-py! cam cpy)
+                (OrbitCam.set-pz! cam cpz)
+                (OrbitCam.set-fx! cam fx)
+                (OrbitCam.set-fy! cam fy)
+                (OrbitCam.set-fz! cam fz)
+                (OrbitCam.set-rx! cam rx)
+                (OrbitCam.set-ry! cam ry)
+                (OrbitCam.set-rz! cam rz)
+                (OrbitCam.set-poke-x! cam (+ cpx (* (* rdx inv-rd) dist)))
+                (OrbitCam.set-poke-y! cam (+ cpy (* (* rdy inv-rd) dist)))
+                (OrbitCam.set-poke-z! cam (+ cpz (* (* rdz inv-rd) dist)))
+                (OrbitCam.set-poke-act! cam act))))))))
+)
