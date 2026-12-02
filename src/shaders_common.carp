@@ -23,8 +23,9 @@
   u11: vec4<f32>, // x=palette_mode(0..3), y=density_gain, z=god_rays, w=ambient_floor
 };
 
-const EMPTY_BRICK: u32 = 0xFFFFFFFFu;
-const CLAIM_BRICK: u32 = 0xFFFFFFFEu;
+const EMPTY_BRICK:    u32 = 0xFFFFFFFFu;
+const CLAIM_BRICK:    u32 = 0xFFFFFFFEu;
+const HALO_EMPTY_BIT: u32 = 0x40000000u;
 
 fn nav_act_off(mb: u32, ping: u32) -> u32 {
   return 16u + select(0u, mb, ping != 0u);
@@ -185,12 +186,13 @@ fn sample_world_lod(
     return max(vec4<f32>(0.0), textureSampleLevel(coarse_t, vol_s, uvw, c_lod));
   }
 
-  let uvw_w  = select(fract(uvw), uvw, wall_mode > 0.5);
-  let p_vox  = clamp(uvw_w * grid_n, vec3<f32>(0.001), vec3<f32>(grid_n - 0.001));
-  let bc     = vec3<i32>(floor(p_vox * 0.125));
-  let slot   = textureLoad(page_t, bc, 0).x;
-  var fine_v = vec4<f32>(0.0);
-  if (slot < mb) {
+  let uvw_w    = select(fract(uvw), uvw, wall_mode > 0.5);
+  let p_vox    = clamp(uvw_w * grid_n, vec3<f32>(0.001), vec3<f32>(grid_n - 0.001));
+  let bc       = vec3<i32>(floor(p_vox * 0.125));
+  let raw_slot = textureLoad(page_t, bc, 0).x;
+  let slot     = raw_slot & 0x3FFFFFFFu;
+  var fine_v   = vec4<f32>(0.0);
+  if (raw_slot != EMPTY_BRICK && slot < mb) {
     let ag    = atlas_ag(mb);
     let ash   = atlas_ash(mb);
     let az    = max(1u, mb >> (ash * 2u));

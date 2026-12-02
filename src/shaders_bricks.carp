@@ -111,7 +111,7 @@ fn try_claim_brick(
   let pop_i = atomicAdd(&nav_rw[8], 1u) & (mb - 1u);
   let slot  = atomicLoad(&nav_rw[nav_free_off(mb) + pop_i]);
   atomicStore(&nav_rw[pt_i], slot);
-  textureStore(page_tex_w, vec3<i32>(i32(bx), i32(by), i32(bz)), vec4<u32>(slot, 0u, 0u, 0u));
+  textureStore(page_tex_w, vec3<i32>(i32(bx), i32(by), i32(bz)), vec4<u32>((slot | HALO_EMPTY_BIT), 0u, 0u, 0u));
 
   let hdr_i = select(0u, 4u, ping != 0u);
   let dst   = atomicAdd(&nav_rw[hdr_i], 1u);
@@ -215,10 +215,10 @@ fn cs_main() {
       @ShadersCommon.header
       @"
 struct PackUni {
-  src_ping: u32,
-  pad0:     u32,
-  pad1:     u32,
-  pad2:     u32,
+  src_ping:  u32,
+  full_pack: u32,
+  pad1:      u32,
+  pad2:      u32,
 };
 
 @group(0) @binding(0) var<uniform> u: SimParams;
@@ -228,6 +228,7 @@ struct PackUni {
 @group(0) @binding(4) var<storage, read_write> stats: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> nav_rw: array<u32>;
 @group(0) @binding(6) var atlas_w: texture_storage_3d<rgba8unorm, write>;
+@group(0) @binding(7) var page_tex_w: texture_storage_3d<r32uint, write>;
 
 var<workgroup> wg_slots: array<u32, 27>;
 var<workgroup> smem_rgba: array<vec2<u32>, 512>;
@@ -270,6 +271,37 @@ fn cs_main(
   let b_pk     = select(0u, nav_rw[nav_act_off(mb, pu.src_ping) + safe_i], in_range);
   let bc       = unpack_bcoord(b_pk);
   let pt_o     = nav_pt_off(mb);
+
+  // Ultra-fast intermediate substep path: scan 512 interior voxels for GC/dilate flags only!
+  if (pu.full_pack == 0u) {
+    if (tid == 0u) {
+      atomicStore(&wg_flags, 0u);
+    }
+    workgroupBarrier();
+    let my_s0 = select(EMPTY_BRICK, nav_rw[pt_o + pt_flat(bc.x, bc.y, bc.z, pt_dim)], in_range);
+    if (my_s0 < mb) {
+      var f0 = 0u;
+      for (var zh = 0u; zh < 2u; zh = zh + 1u) {
+        let lz0 = lid.z + zh * 4u;
+        let st0 = unpack_state(state_in[brick_vox_idx(my_s0, lid.x, lid.y, lz0)]);
+        let m0  = max(max(abs(st0.x), abs(st0.y)), max(abs(st0.z), st0.w));
+        if (m0 > 1e-4) {
+          f0 = f0 | 1u;
+          if (lid.x < 2u || lid.x > 5u || lid.y < 2u || lid.y > 5u || lz0 < 2u || lz0 > 5u) {
+            f0 = f0 | 2u;
+          }
+        }
+      }
+      if (f0 != 0u) {
+        atomicOr(&wg_flags, f0);
+      }
+    }
+    workgroupBarrier();
+    if (my_s0 < mb && tid == 0u) {
+      nav_rw[nav_flags_off(mb) + my_s0] = atomicLoad(&wg_flags);
+    }
+    return;
+  }
 
   if (tid < 27u) {
     let dz  = i32(tid / 9u) - 1;
@@ -427,7 +459,10 @@ fn cs_main(
   }
 
   if (valid_b && tid == 0u) {
-    nav_rw[nav_flags_off(mb) + my_slot] = atomicLoad(&wg_flags);
+    let flgs = atomicLoad(&wg_flags);
+    nav_rw[nav_flags_off(mb) + my_slot] = flgs;
+    let pt_val = select((my_slot | HALO_EMPTY_BIT), my_slot, (flgs & 1u) != 0u);
+    textureStore(page_tex_w, vec3<i32>(i32(bc.x), i32(bc.y), i32(bc.z)), vec4<u32>(pt_val, 0u, 0u, 0u));
     if (wg_r[0] > 0u) {
       atomicAdd(&stats[0], wg_r[0] & 4095u);
       atomicAdd(&stats[4], wg_r[0] >> 12u);
@@ -698,7 +733,7 @@ fn cs_main(
   let slot  = atomicLoad(&nav_rw[nav_free_off(mb) + pop_i]);
   atomicStore(&nav_rw[nav_flags_off(mb) + slot], 0u);
   atomicStore(&nav_rw[nb_p], slot);
-  textureStore(page_tex_w, vec3<i32>(i32(wx), i32(wy), i32(wz)), vec4<u32>(slot, 0u, 0u, 0u));
+  textureStore(page_tex_w, vec3<i32>(i32(wx), i32(wy), i32(wz)), vec4<u32>((slot | HALO_EMPTY_BIT), 0u, 0u, 0u));
 
   let hdr_i = select(0u, 4u, du.dst_ping != 0u);
   let dst   = atomicAdd(&nav_rw[hdr_i], 1u);

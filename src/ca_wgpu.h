@@ -423,7 +423,8 @@ typedef struct CAGPU {
 
     WGPUBuffer mip_uni[4];
     WGPUBuffer prep_step_uni[2]; /* (next_ping, inc_step=1, 0, 0) */
-    WGPUBuffer pack_uni[2];
+    WGPUBuffer pack_uni[2];      /* (src_ping, full_pack=1, 0, 0) */
+    WGPUBuffer pack_fast_uni[2]; /* (src_ping, full_pack=0, 0, 0) */
     WGPUBuffer gc_uni[2];
     WGPUBuffer dil_step_uni[2];
     WGPUBuffer dil_cur_uni[2];
@@ -469,6 +470,7 @@ typedef struct CAGPU {
     WGPUBindGroup bg_step_default[2];
     WGPUBindGroup bg_step_custom[2];
     WGPUBindGroup bg_pack_atlas_step[2];
+    WGPUBindGroup bg_pack_atlas_fast[2];
     WGPUBindGroup bg_pack_atlas_cur[2];
     WGPUBindGroup bg_mip_down[4];
     WGPUBindGroup bg_brick_gc[2];
@@ -478,6 +480,7 @@ typedef struct CAGPU {
     WGPUBindGroup bg_bm_load[2];
     WGPUBindGroup bg_raymarch;
     bool          has_custom_step;
+    bool          custom_uses_shells;
 
     int      ping;
     uint32_t step_count;
@@ -761,26 +764,33 @@ static void ca_record_sim_step(CAGPU* w, WGPUCommandEncoder enc, bool sync_final
         ca_clear_stats(w, enc);
     }
 
-    int      p        = w->ping;
-    int      p_nx     = 1 - p;
-    uint64_t ind_off  = (uint64_t)p * 16ull;
-    bool     use_cust = (g_ui_mod_custom > 0.5f) && w->has_custom_step && (w->p_step_custom != NULL);
+    int      p         = w->ping;
+    int      p_nx      = 1 - p;
+    uint64_t ind_off   = (uint64_t)p * 16ull;
+    bool     use_cust  = (g_ui_mod_custom > 0.5f) && w->has_custom_step && (w->p_step_custom != NULL);
+    bool     need_full = sync_final || (use_cust && w->custom_uses_shells);
 
     /* ComputePass 1: Indirect 8^3 Brick Rule Step (10x10x10 LDS Halo + Mip/Atlas Shells) */
     ca_dispatch_indirect(enc, use_cust ? w->p_step_custom : w->p_step_default,
                               use_cust ? w->bg_step_custom[p] : w->bg_step_default[p],
                               w->indirect_buf, ind_off);
 
-    ca_clear_mip0_buf(w, enc);
+    if (need_full) {
+        ca_clear_mip0_buf(w, enc);
+    }
 
-    /* ComputePass 2: NavPrep (+1 GPU step) -> PackAtlas -> MipDown x4 -> BrickGC -> BrickDilate */
+    /* ComputePass 2: NavPrep (+1 GPU step) -> PackAtlas (or FastFlagScan) -> [MipDown x4] -> BrickGC -> BrickDilate */
     WGPUComputePassEncoder pass2 = wgpuCommandEncoderBeginComputePass(enc, NULL);
     ca_pass_dispatch_3d(pass2, w->p_nav_prep, w->bg_nav_prep[p_nx], 1u, 1u, 1u);
-    ca_pass_dispatch_indirect(pass2, w->p_pack_atlas, w->bg_pack_atlas_step[p], w->indirect_buf, ind_off);
-    for (int lv = 0; lv < 4; ++lv) {
-        uint32_t d = w->mip_dims[lv + 1];
-        uint32_t g = (d + 3u) / 4u;
-        ca_pass_dispatch_3d(pass2, w->p_mip_down, w->bg_mip_down[lv], g, g, g);
+    ca_pass_dispatch_indirect(pass2, w->p_pack_atlas,
+                              need_full ? w->bg_pack_atlas_step[p] : w->bg_pack_atlas_fast[p],
+                              w->indirect_buf, ind_off);
+    if (need_full) {
+        for (int lv = 0; lv < 4; ++lv) {
+            uint32_t d = w->mip_dims[lv + 1];
+            uint32_t g = (d + 3u) / 4u;
+            ca_pass_dispatch_3d(pass2, w->p_mip_down, w->bg_mip_down[lv], g, g, g);
+        }
     }
     ca_pass_dispatch_indirect(pass2, w->p_brick_gc,     w->bg_brick_gc[p],          w->indirect_buf, ind_off);
     ca_pass_dispatch_indirect(pass2, w->p_brick_dilate, w->bg_brick_dilate_step[p], w->indirect_buf, ind_off);
@@ -791,7 +801,9 @@ static void ca_record_sim_step(CAGPU* w, WGPUCommandEncoder enc, bool sync_final
     w->step_count++;
 
     ca_sync_indirect(w, enc);
-    ca_copy_mips_to_tex(w, enc);
+    if (need_full) {
+        ca_copy_mips_to_tex(w, enc);
+    }
 }
 
 static bool ca_make_step_bgs(CAGPU* w, WGPUComputePipeline pipe, WGPUBindGroup out_bg[2]) {
@@ -869,11 +881,15 @@ static bool ca_compile_custom_step(CAGPU* w, const char* user_src) {
     if (w->p_step_custom) {
         wgpuComputePipelineRelease(w->p_step_custom);
     }
-    w->p_step_custom     = new_pipe;
-    w->bg_step_custom[0] = new_bg[0];
-    w->bg_step_custom[1] = new_bg[1];
-    w->has_custom_step   = true;
-    g_ui_mod_custom      = 1.0f;
+    w->p_step_custom      = new_pipe;
+    w->bg_step_custom[0]  = new_bg[0];
+    w->bg_step_custom[1]  = new_bg[1];
+    w->has_custom_step    = true;
+    w->custom_uses_shells = (strstr(user_src, "shell_avg") != NULL ||
+                             strstr(user_src, "sample_world_lod") != NULL ||
+                             strstr(user_src, "vol_tex") != NULL ||
+                             strstr(user_src, "atlas_tex") != NULL);
+    g_ui_mod_custom       = 1.0f;
 #ifdef __EMSCRIPTEN__
     emscripten_run_script("if(window.ca_on_compile)window.ca_on_compile(true,'');");
 #endif
@@ -975,6 +991,7 @@ static void ca_gpu_free_grid(CAGPU* w) {
         ca_release_bg(&w->bg_step_default[p]);
         ca_release_bg(&w->bg_step_custom[p]);
         ca_release_bg(&w->bg_pack_atlas_step[p]);
+        ca_release_bg(&w->bg_pack_atlas_fast[p]);
         ca_release_bg(&w->bg_pack_atlas_cur[p]);
         ca_release_bg(&w->bg_brick_gc[p]);
         ca_release_bg(&w->bg_brick_dilate_step[p]);
@@ -1155,7 +1172,7 @@ static bool ca_gpu_alloc_grid(CAGPU* w, uint32_t grid_n) {
         };
         w->bg_poke[p] = ca_make_cbg(ctx, w->p_poke, e_poke, 4);
 
-        WGPUBindGroupEntry e_pa_step[7] = {
+        WGPUBindGroupEntry e_pa_step[8] = {
             {.binding = 0, .buffer = w->sim_uni[p],   .size = WGPU_WHOLE_SIZE},
             {.binding = 1, .buffer = w->pack_uni[p],  .size = WGPU_WHOLE_SIZE},
             {.binding = 2, .buffer = s_out,           .size = WGPU_WHOLE_SIZE},
@@ -1163,10 +1180,23 @@ static bool ca_gpu_alloc_grid(CAGPU* w, uint32_t grid_n) {
             {.binding = 4, .buffer = w->stats_gpu,    .size = WGPU_WHOLE_SIZE},
             {.binding = 5, .buffer = w->brick_nav,    .size = WGPU_WHOLE_SIZE},
             {.binding = 6, .textureView = w->atlas_view},
+            {.binding = 7, .textureView = w->page_view},
         };
-        w->bg_pack_atlas_step[p] = ca_make_cbg(ctx, w->p_pack_atlas, e_pa_step, 7);
+        w->bg_pack_atlas_step[p] = ca_make_cbg(ctx, w->p_pack_atlas, e_pa_step, 8);
 
-        WGPUBindGroupEntry e_pa_cur[7] = {
+        WGPUBindGroupEntry e_pa_fast[8] = {
+            {.binding = 0, .buffer = w->sim_uni[p],       .size = WGPU_WHOLE_SIZE},
+            {.binding = 1, .buffer = w->pack_fast_uni[p], .size = WGPU_WHOLE_SIZE},
+            {.binding = 2, .buffer = s_out,               .size = WGPU_WHOLE_SIZE},
+            {.binding = 3, .buffer = w->mip_pack_buf,     .size = WGPU_WHOLE_SIZE},
+            {.binding = 4, .buffer = w->stats_gpu,        .size = WGPU_WHOLE_SIZE},
+            {.binding = 5, .buffer = w->brick_nav,        .size = WGPU_WHOLE_SIZE},
+            {.binding = 6, .textureView = w->atlas_view},
+            {.binding = 7, .textureView = w->page_view},
+        };
+        w->bg_pack_atlas_fast[p] = ca_make_cbg(ctx, w->p_pack_atlas, e_pa_fast, 8);
+
+        WGPUBindGroupEntry e_pa_cur[8] = {
             {.binding = 0, .buffer = w->sim_uni[p],   .size = WGPU_WHOLE_SIZE},
             {.binding = 1, .buffer = w->pack_uni[p],  .size = WGPU_WHOLE_SIZE},
             {.binding = 2, .buffer = s_in,            .size = WGPU_WHOLE_SIZE},
@@ -1174,8 +1204,9 @@ static bool ca_gpu_alloc_grid(CAGPU* w, uint32_t grid_n) {
             {.binding = 4, .buffer = w->stats_gpu,    .size = WGPU_WHOLE_SIZE},
             {.binding = 5, .buffer = w->brick_nav,    .size = WGPU_WHOLE_SIZE},
             {.binding = 6, .textureView = w->atlas_view},
+            {.binding = 7, .textureView = w->page_view},
         };
-        w->bg_pack_atlas_cur[p] = ca_make_cbg(ctx, w->p_pack_atlas, e_pa_cur, 7);
+        w->bg_pack_atlas_cur[p] = ca_make_cbg(ctx, w->p_pack_atlas, e_pa_cur, 8);
 
         WGPUBindGroupEntry e_gc[7] = {
             {.binding = 0, .buffer = w->sim_uni[p], .size = WGPU_WHOLE_SIZE},
@@ -1348,11 +1379,13 @@ static CAGPU* ca_gpu_create_from_table(WGPUContext* ctx, const char* surf_fmt) {
 
     for (int p = 0; p < 2; ++p) {
         uint32_t up_step[4] = {(uint32_t)p, 1u, 0u, 0u};
-        uint32_t up_pack[4] = {(uint32_t)p, 0u, 0u, 0u};
+        uint32_t up_pack[4] = {(uint32_t)p, 1u, 0u, 0u};
+        uint32_t up_fast[4] = {(uint32_t)p, 0u, 0u, 0u};
         uint32_t ugc[4]     = {(uint32_t)p, (uint32_t)(1 - p), 0u, 0u};
         uint32_t udc[4]     = {(uint32_t)p, (uint32_t)p, 0u, 0u};
         w->prep_step_uni[p] = ca_make_buf(ctx, 16, uni_use, up_step);
         w->pack_uni[p]      = ca_make_buf(ctx, 16, uni_use, up_pack);
+        w->pack_fast_uni[p] = ca_make_buf(ctx, 16, uni_use, up_fast);
         w->gc_uni[p]        = ca_make_buf(ctx, 16, uni_use, ugc);
         w->dil_step_uni[p]  = ca_make_buf(ctx, 16, uni_use, ugc);
         w->dil_cur_uni[p]   = ca_make_buf(ctx, 16, uni_use, udc);

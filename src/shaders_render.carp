@@ -289,9 +289,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let t_start = max(t_near, 0.0);
   let ag      = atlas_ag(mb);
   let ash     = atlas_ash(mb);
+  let sb_sh   = select(select(select(3u, 2u, pt_dim <= 64u), 1u, pt_dim <= 32u), 0u, pt_dim <= 16u);
+  let sb_shv  = vec3<u32>(sb_sh);
+  let sb_vsh  = vec3<u32>(sb_sh + 3u);
+  let sb_vox  = f32(8u << sb_sh);
+  let sb_brks = i32(1u << sb_sh);
 
   // =========================================================================
-  // MODE 0: CRISP SHADED VOXEL CUBES (Exact 2-Level Brick->Voxel DDA + AO)
+  // MODE 0: CRISP SHADED VOXEL CUBES (Exact 3-Level SuperBlock->Brick->Voxel DDA)
   // =========================================================================
   if (u.u2.x < 0.5) {
     let vox_iso  = u.u2.y;
@@ -313,6 +318,49 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
       if (t_cur >= t_far || bc.x < 0 || bc.x >= pt_i || bc.y < 0 || bc.y >= pt_i || bc.z < 0 || bc.z >= pt_i) {
         break;
       }
+
+      // Mip-3 Super-Brick Empty-Space Leap (jumps 16..64 voxels in 1 cycle!)
+      if (sb_sh > 0u) {
+        let mc = bc >> sb_shv;
+        if (textureLoad(vol_tex, mc, 3).w < vox_iso) {
+          let sb_lo  = vec3<f32>(mc << sb_vsh);
+          let sb_hi  = sb_lo + vec3<f32>(sb_vox);
+          let sb_far = select(sb_lo, sb_hi, rd >= vec3<f32>(0.0));
+          let t_sb   = (sb_far - ro) * inv_rd;
+          var ax     = 2;
+          if (t_sb.x <= t_sb.y && t_sb.x <= t_sb.z) {
+            t_cur = t_sb.x;
+            cur_n = vec3<f32>(-step_f.x, 0.0, 0.0);
+            ax    = 0;
+          } else if (t_sb.y <= t_sb.z) {
+            t_cur = t_sb.y;
+            cur_n = vec3<f32>(0.0, -step_f.y, 0.0);
+            ax    = 1;
+          } else {
+            t_cur = t_sb.z;
+            cur_n = vec3<f32>(0.0, 0.0, -step_f.z);
+          }
+          if (t_cur >= t_far) { break; }
+          let p_ex  = ro + rd * t_cur;
+          let mc_lo = mc * sb_brks;
+          let mc_hi = mc_lo + vec3<i32>(sb_brks - 1);
+          bc = clamp(vec3<i32>(floor(p_ex * 0.125)), mc_lo, mc_hi);
+          if (ax == 0) {
+            bc.x = select(mc_lo.x - 1, mc_lo.x + sb_brks, step_i.x > 0);
+          } else if (ax == 1) {
+            bc.y = select(mc_lo.y - 1, mc_lo.y + sb_brks, step_i.y > 0);
+          } else {
+            bc.z = select(mc_lo.z - 1, mc_lo.z + sb_brks, step_i.z > 0);
+          }
+          if (bc.x < 0 || bc.x >= pt_i || bc.y < 0 || bc.y >= pt_i || bc.z < 0 || bc.z >= pt_i) {
+            break;
+          }
+          let nb_f = vec3<f32>(bc + select(vec3<i32>(0), vec3<i32>(1), rd >= vec3<f32>(0.0))) * 8.0;
+          t_max_b  = max(vec3<f32>(t_cur), (nb_f - ro) * inv_rd);
+          continue;
+        }
+      }
+
       let t_exit_b = min(t_far, min(min(t_max_b.x, t_max_b.y), t_max_b.z));
       let slot     = textureLoad(page_tex, bc, 0).x;
 
@@ -428,6 +476,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (t >= t_far || trans < 0.012) { break; }
     let p  = ro + rd * t;
     let bc = clamp(vec3<i32>(floor(p * 0.125)), vec3<i32>(0), vec3<i32>(pt_i - 1));
+
+    if (sb_sh > 0u) {
+      let mc1 = bc >> sb_shv;
+      if (textureLoad(vol_tex, mc1, 3).w <= 0.015) {
+        let sb_lo = vec3<f32>(mc1 << sb_vsh);
+        let sb_hi = sb_lo + vec3<f32>(sb_vox);
+        let tb_s  = max((sb_lo - ro) * inv_rd, (sb_hi - ro) * inv_rd);
+        let t_nx  = max(t + dt_fine, min(t_far, min(min(tb_s.x, tb_s.y), tb_s.z)) + 0.05);
+        if (ray_k > 0.02) {
+          let mid_p = ro + rd * (0.5 * (t + t_nx));
+          let ls    = eval_light_rig(mid_p, gn, u.u3.x, time_s, u.u7.xyz);
+          let sh    = eval_mip_shadow(mid_p, ls.dir, ls.max_dist, gn, inv_gn, wall_mode, u.u3.z);
+          let phase = 0.25 + 0.75 * pow(max(0.0, dot(rd, -ls.dir)), 4.0);
+          acc = acc + trans * ls.col * (sh * phase * ray_k * 0.0022 * (t_nx - t));
+        }
+        t = t_nx;
+        continue;
+      }
+    }
+
     let sl = textureLoad(page_tex, bc, 0).x;
 
     if (sl >= mb) {
