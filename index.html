@@ -6,6 +6,15 @@
   <title>CA Workshop — 3D Sparse-Brick Cellular Automata &amp; Morphogenesis Synth</title>
   <link rel="icon" href="data:," />
   <meta name="description" content="Real-time 64³–1024³ sparse-brick WebGPU 3D Cellular Automata &amp; PDE Workshop with live WGSL rule hot-swapping, shaded voxel DDA + AO, and volumetric raymarching." />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="CA Workshop — 3D Sparse-Brick WebGPU Cellular Automata Synth" />
+  <meta property="og:description" content="64³–1024³ sparse-brick 3D CA &amp; Reaction-Diffusion workshop in 180 KB of WASM + WebGPU. Live WGSL rule hot-swapping, shaded voxel DDA + AO, and volumetric raymarching." />
+  <meta property="og:url" content="https://sqrew.github.io/ca_workshop/" />
+  <meta property="og:image" content="https://sqrew.github.io/ca_workshop/preview.jpg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="CA Workshop — 3D Sparse-Brick WebGPU CA Synth" />
+  <meta name="twitter:description" content="Real-time 64³–1024³ sparse-brick 3D Cellular Automata &amp; Morphogenesis Workshop with live WGSL hot-swapping." />
+  <meta name="twitter:image" content="https://sqrew.github.io/ca_workshop/preview.jpg" />
   <style>
     :root {
       --bg-panel: rgba(8, 13, 24, 0.88);
@@ -92,13 +101,27 @@
       padding: 6px 11px; font-weight: 700;
     }
     #rack {
-      position: fixed; top: 48px; right: 12px; bottom: 12px; width: 392px;
+      position: fixed; top: 48px; right: 12px; bottom: 12px; width: 408px;
       max-width: calc(100vw - 24px); z-index: 25;
       display: flex; flex-direction: column; gap: 9px;
       padding: 11px; border-radius: 12px;
       background: var(--bg-panel); border: 1px solid var(--border);
       backdrop-filter: blur(14px); overflow-y: auto;
       box-shadow: 0 16px 44px rgba(0, 0, 0, 0.55);
+      scrollbar-width: thin;
+      scrollbar-color: rgba(108, 228, 255, 0.35) rgba(6, 10, 20, 0.5);
+    }
+    #rack::-webkit-scrollbar, textarea#wgsl-ed::-webkit-scrollbar, #sdk-drawer::-webkit-scrollbar {
+      width: 6px; height: 6px;
+    }
+    #rack::-webkit-scrollbar-track, textarea#wgsl-ed::-webkit-scrollbar-track, #sdk-drawer::-webkit-scrollbar-track {
+      background: rgba(6, 10, 20, 0.45); border-radius: 4px;
+    }
+    #rack::-webkit-scrollbar-thumb, textarea#wgsl-ed::-webkit-scrollbar-thumb, #sdk-drawer::-webkit-scrollbar-thumb {
+      background: rgba(96, 178, 232, 0.38); border-radius: 4px;
+    }
+    #rack::-webkit-scrollbar-thumb:hover, textarea#wgsl-ed::-webkit-scrollbar-thumb:hover {
+      background: rgba(108, 228, 255, 0.65);
     }
     #rack.hidden, #top-hud.hidden, #hint-bar.hidden { display: none; }
 
@@ -135,14 +158,31 @@
       flex: 1 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
     .row input[type="range"] {
-      flex: 0 0 148px; accent-color: var(--cyan); cursor: pointer; height: 4px;
+      flex: 0 0 118px; accent-color: var(--cyan); cursor: pointer; height: 4px;
     }
     .val-box {
-      flex: 0 0 48px; text-align: right; font-family: var(--mono);
+      flex: 0 0 46px; text-align: right; font-family: var(--mono);
       font-size: 10.5px; color: var(--gold);
     }
     .seg-row { display: flex; gap: 5px; flex-wrap: wrap; }
     .seg-row > button { flex: 1 1 auto; }
+
+    .mini-pill {
+      padding: 2px 7px; font-size: 10px; border-radius: 5px;
+      text-transform: none; letter-spacing: 0;
+    }
+    #sdk-drawer {
+      display: none; max-height: 210px; overflow-y: auto;
+      background: rgba(4, 9, 18, 0.92);
+      border: 1px solid rgba(108, 228, 255, 0.30); border-radius: 7px;
+      padding: 7px 9px; font-family: var(--mono); font-size: 10.2px;
+      line-height: 1.48; color: #c7dcf5; user-select: text;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(108, 228, 255, 0.35) rgba(6, 10, 20, 0.5);
+    }
+    #sdk-drawer.open { display: block; }
+    #sdk-drawer code { color: var(--cyan); }
+    #sdk-drawer b { color: var(--gold); }
 
     textarea#wgsl-ed {
       width: 100%; min-height: 215px; resize: vertical;
@@ -150,6 +190,8 @@
       border: 1px solid rgba(86, 148, 214, 0.38); border-radius: 7px;
       padding: 8px 9px; font-family: var(--mono); font-size: 11px;
       line-height: 1.42; tab-size: 2; user-select: text; outline: none;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(108, 228, 255, 0.35) rgba(6, 10, 20, 0.5);
     }
     textarea#wgsl-ed:focus { border-color: var(--cyan); }
 
@@ -272,13 +314,24 @@
     <div class="card">
       <div class="card-hdr">
         <span>3. Live WGSL Rule (step_cell)</span>
-        <span style="font-size:9.5px;color:var(--muted)">Ctrl+Enter</span>
+        <span style="display:flex;align-items:center;gap:6px">
+          <span style="font-size:9.5px;color:var(--muted)">Ctrl+Enter</span>
+          <button id="btn-sdk" class="mini-pill" title="Toggle WGSL SDK Cheat-Sheet">? SDK</button>
+        </span>
+      </div>
+      <div id="sdk-drawer">
+        <b>CellCtx (`ctx`)</b>: <code>ctx.me</code> (vec4: .rgb + .w state, 0=air) · <code>ctx.coord</code> (vec3&lt;i32&gt;) · <code>ctx.uvw</code> (0..1) · <code>ctx.centered</code> (-1..1) · <code>ctx.step</code> (u32) · <code>ctx.grid_n</code> · <code>ctx.dt</code> · <code>ctx.time</code> · <code>ctx.p</code> (vec4 sliders)<br/>
+        <b>10³ Halo (O(1) smem)</b>: <code>nb(ctx,dx,dy,dz)</code> · <code>alive(ctx,dx,dy,dz)</code> · <code>firing(ctx,dx,dy,dz)</code> · <code>count_vn(ctx)</code> · <code>count_firing_vn(ctx)</code> · <code>count_edges(ctx)</code> · <code>count_corners(ctx)</code> · <code>count_moore(ctx)</code> · <code>count_firing_moore(ctx)</code> · <code>count_tetra_fcc(ctx)</code> · <code>count_tetra_sym(ctx)</code><br/>
+        <b>PDE &amp; Multi-Scale</b>: <code>laplacian19(ctx)</code> (vec4) · <code>shell_avg(ctx, radius_vox)</code> (vec4)<br/>
+        <b>Color &amp; RNG</b>: <code>spectral_tint(t)</code> · <code>heat_tint(t)</code> · <code>coord_prism(ctx)</code> · <code>rand01(seed_u32)</code> · <code>pcg_hash(u32)</code><br/>
+        <b>Auto-Sliders</b>: <code>// @param x: Label | def | min | max | step</code> (x, y, z, w)
       </div>
       <div id="dyn-params"></div>
       <textarea id="wgsl-ed" spellcheck="false"></textarea>
       <div class="seg-row">
         <button id="btn-compile" class="accent">⚡ Compile &amp; Hot-Swap</button>
         <button id="btn-compile-reset">⚡ Compile + Reset</button>
+        <button id="btn-share" title="Copy Shareable Permalink URL">🔗 Share Link</button>
       </div>
       <div id="compile-status">✓ Ready — 10³ Shared-Memory Halo + Multi-Scale Mip Shells</div>
     </div>
@@ -723,7 +776,8 @@ fn step_cell(ctx: CellCtx) -> vec4<f32> {
 
     // Parse // @param x|y|z|w: Label | default | min | max | step
     const PARAM_IDS = { x: 19, y: 20, z: 21, w: 22 };
-    function parseAndBuildParamSliders(code) {
+    let curParams = { x: 1, y: 1, z: 1, w: 1 };
+    function parseAndBuildParamSliders(code, overrideP) {
       const box = document.getElementById("dyn-params");
       box.innerHTML = "";
       const re = /^\/\/\s*@param\s+([xyzw])\s*:\s*([^|]+)\|\s*([-\d.]+)\s*\|\s*([-\d.]+)\s*\|\s*([-\d.]+)\s*\|\s*([-\d.]+)/gm;
@@ -731,12 +785,14 @@ fn step_cell(ctx: CellCtx) -> vec4<f32> {
       while ((m = re.exec(code)) !== null) {
         const ch   = m[1];
         const lbl  = m[2].trim();
-        const defV = parseFloat(m[3]);
+        const rawD = parseFloat(m[3]);
         const minV = parseFloat(m[4]);
         const maxV = parseFloat(m[5]);
         const stpV = parseFloat(m[6]);
+        const defV = (overrideP && typeof overrideP[ch] === "number") ? overrideP[ch] : rawD;
         const pid  = PARAM_IDS[ch];
 
+        curParams[ch] = defV;
         caParam(pid, defV);
 
         const row = document.createElement("div");
@@ -744,6 +800,7 @@ fn step_cell(ctx: CellCtx) -> vec4<f32> {
         row.style.marginBottom = "4px";
         const lab = document.createElement("label");
         lab.textContent = `p.${ch} · ${lbl}`;
+        lab.title = `ctx.p.${ch} — ${lbl}`;
         const inp = document.createElement("input");
         inp.type  = "range";
         inp.min   = minV; inp.max = maxV; inp.step = stpV; inp.value = defV;
@@ -752,6 +809,7 @@ fn step_cell(ctx: CellCtx) -> vec4<f32> {
         val.textContent = defV.toFixed(stpV < 0.01 ? 3 : 2);
         inp.addEventListener("input", () => {
           const v = parseFloat(inp.value);
+          curParams[ch] = v;
           val.textContent = v.toFixed(stpV < 0.01 ? 3 : 2);
           caParam(pid, v);
         });
@@ -779,6 +837,9 @@ fn step_cell(ctx: CellCtx) -> vec4<f32> {
     function loadCartridge(idx, triggerReset) {
       const c = CARTRIDGES[idx];
       if (!c) return;
+      if (window.location.hash) {
+        history.replaceState(null, "", window.location.pathname + window.location.search);
+      }
       document.querySelectorAll(".preset-btn").forEach((b, i) => b.classList.toggle("active", i === idx));
       document.getElementById("active-rule-tag").textContent = c.title;
 
@@ -933,6 +994,110 @@ fn step_cell(ctx: CellCtx) -> vec4<f32> {
     document.getElementById("btn-compile").addEventListener("click", () => compileEditor(false));
     document.getElementById("btn-compile-reset").addEventListener("click", () => compileEditor(true));
 
+    // Toggle collapsible ? SDK cheat-sheet
+    document.getElementById("btn-sdk").addEventListener("click", () => {
+      const dr = document.getElementById("sdk-drawer");
+      const open = dr.classList.toggle("open");
+      document.getElementById("btn-sdk").classList.toggle("active", open);
+    });
+
+    // Zero-Backend Shareable URL Cartridge (#c= deflate-raw base64url, #b= plain fallback)
+    function bytesToB64Url(bytes) {
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+    function b64UrlToBytes(str) {
+      let b64 = str.replace(/-/g, "+").replace(/_/g, "/");
+      while (b64.length % 4) b64 += "=";
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    async function encodeShareHash() {
+      const state = {
+        code:   document.getElementById("wgsl-ed").value,
+        p:      curParams,
+        grid:   parseFloat(document.getElementById("sel-grid").value),
+        seed:   parseFloat(document.getElementById("sel-seed").value),
+        wall:   parseFloat(document.getElementById("sel-wall").value),
+        pal:    parseFloat(document.getElementById("sel-pal").value),
+        render: curRender,
+        hz:     parseFloat(document.getElementById("sl-hz").value),
+        sub:    parseFloat(document.getElementById("sl-sub").value),
+        dt:     parseFloat(document.getElementById("sl-dt").value),
+        srad:   parseFloat(document.getElementById("sl-srad").value)
+      };
+      const raw = new TextEncoder().encode(JSON.stringify(state));
+      if (typeof CompressionStream !== "undefined") {
+        const cs = new CompressionStream("deflate-raw");
+        const wr = cs.writable.getWriter();
+        wr.write(raw);
+        wr.close();
+        const buf = await new Response(cs.readable).arrayBuffer();
+        return "#c=" + bytesToB64Url(new Uint8Array(buf));
+      }
+      return "#b=" + bytesToB64Url(raw);
+    }
+    async function tryLoadFromHash() {
+      const h = window.location.hash || "";
+      if (!h.startsWith("#c=") && !h.startsWith("#b=")) return false;
+      try {
+        const bytes = b64UrlToBytes(h.slice(3));
+        let jsonStr;
+        if (h.startsWith("#c=") && typeof DecompressionStream !== "undefined") {
+          const ds = new DecompressionStream("deflate-raw");
+          const wr = ds.writable.getWriter();
+          wr.write(bytes);
+          wr.close();
+          const buf = await new Response(ds.readable).arrayBuffer();
+          jsonStr = new TextDecoder().decode(buf);
+        } else {
+          jsonStr = new TextDecoder().decode(bytes);
+        }
+        const st = JSON.parse(jsonStr);
+        if (!st || typeof st.code !== "string") return false;
+
+        document.querySelectorAll(".preset-btn").forEach(b => b.classList.remove("active"));
+        document.getElementById("active-rule-tag").textContent = "Shared Rule";
+
+        if (st.grid) { document.getElementById("sel-grid").value = String(st.grid); caParam(6, st.grid); }
+        if (typeof st.seed === "number") { document.getElementById("sel-seed").value = String(st.seed); caParam(7, st.seed); }
+        if (typeof st.wall === "number") { document.getElementById("sel-wall").value = String(st.wall); caParam(10, st.wall); }
+        if (typeof st.pal === "number")  { document.getElementById("sel-pal").value  = String(st.pal);  caParam(29, st.pal); }
+        if (typeof st.render === "number") setRenderModeUI(st.render);
+        if (typeof st.hz === "number")   { setSliderUI("sl-hz",   "vl-hz",   st.hz,   v => `${v} Hz`);    caParam(1, st.hz); }
+        if (typeof st.sub === "number")  { setSliderUI("sl-sub",  "vl-sub",  st.sub,  v => `${v}×`);      caParam(2, st.sub); }
+        if (typeof st.dt === "number")   { setSliderUI("sl-dt",   "vl-dt",   st.dt,   v => v.toFixed(2)); caParam(0, st.dt); }
+        if (typeof st.srad === "number") { setSliderUI("sl-srad", "vl-srad", st.srad, v => v.toFixed(1)); caParam(8, st.srad); }
+
+        document.getElementById("wgsl-ed").value = st.code;
+        parseAndBuildParamSliders(st.code, st.p);
+        sendWGSL(st.code);
+        caCmd(1);
+        return true;
+      } catch (err) {
+        console.warn("Could not decode shared rule hash:", err);
+        return false;
+      }
+    }
+    document.getElementById("btn-share").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-share");
+      try {
+        const hash = await encodeShareHash();
+        history.replaceState(null, "", hash);
+        await navigator.clipboard.writeText(window.location.href);
+        const prev = btn.textContent;
+        btn.textContent = "✓ Copied Link!";
+        btn.classList.add("active");
+        setTimeout(() => { btn.textContent = prev; btn.classList.remove("active"); }, 1800);
+      } catch (_) {
+        btn.textContent = "✓ URL Updated";
+        setTimeout(() => { btn.textContent = "🔗 Share Link"; }, 1800);
+      }
+    });
+
     document.getElementById("wgsl-ed").addEventListener("keydown", e => {
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
         e.preventDefault();
@@ -948,7 +1113,7 @@ fn step_cell(ctx: CellCtx) -> vec4<f32> {
       el.addEventListener("pointerleave", () => caParam(33, 0));
     }
 
-    // Collapsible UI Rack
+    // Collapsible UI Rack (auto-collapsed on narrow/mobile viewports)
     let uiHidden = false;
     function toggleUI() {
       uiHidden = !uiHidden;
@@ -958,6 +1123,9 @@ fn step_cell(ctx: CellCtx) -> vec4<f32> {
       caParam(33, 0);
     }
     document.getElementById("rack-toggle").addEventListener("click", toggleUI);
+    if (window.innerWidth < 820) {
+      toggleUI();
+    }
 
     window.addEventListener("keydown", e => {
       if (document.activeElement && document.activeElement.tagName === "TEXTAREA") return;
@@ -1000,9 +1168,12 @@ fn step_cell(ctx: CellCtx) -> vec4<f32> {
         onRuntimeInitialized: function() {
           wasmReady = true;
           syncCanvasSize();
-          setTimeout(() => {
+          setTimeout(async () => {
             syncCanvasSize();
-            parseAndBuildParamSliders(CARTRIDGES[0].code);
+            const loadedHash = await tryLoadFromHash();
+            if (!loadedHash) {
+              parseAndBuildParamSliders(CARTRIDGES[0].code);
+            }
           }, 120);
         }
       };

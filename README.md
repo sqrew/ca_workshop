@@ -2,6 +2,8 @@
 
 **Live WebGPU Synth:** [https://sqrew.github.io/ca_workshop/](https://sqrew.github.io/ca_workshop/)
 
+![CA Workshop — 3D Sierpinski Tetrahedron in Sparse Bricks](preview.jpg)
+
 **Universal $64^3 \to 1024^3$ Sparse-Brick WebGPU 3D Cellular Automata & Morphogenesis Synth** — built in **Carp -> C99 -> WebAssembly + WebGPU**.
 
 ## Highlights
